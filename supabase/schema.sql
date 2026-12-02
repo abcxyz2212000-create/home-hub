@@ -970,7 +970,10 @@ returns text language sql stable security definer set search_path = public as $$
   from jsonb_array_elements(coalesce(v, '[]'::jsonb)) r;
 $$;
 
-create or replace function public.record_change(p_group text, p_year integer, p_title text, p_url text, p_line text)
+-- One signature only (2026-12-02: p_ref added): the 5-argument version is removed first, so that a call with 5
+-- arguments is never ambiguous while this file runs. This first version is replaced below (変更の回覧).
+drop function if exists public.record_change(text, integer, text, text, text);
+create or replace function public.record_change(p_group text, p_year integer, p_title text, p_url text, p_line text, p_ref jsonb default null)
 returns void language plpgsql security definer set search_path = public as $$
 declare
   actor uuid := public.current_member_id();
@@ -1119,7 +1122,7 @@ begin
 end;
 $$;
 
-revoke all on function public.record_change(text, integer, text, text, text) from public, anon, authenticated;
+revoke all on function public.record_change(text, integer, text, text, text, jsonb) from public, anon, authenticated;
 do $$
 declare
   t text;
@@ -1551,7 +1554,6 @@ create policy member_delete on public.workflow_attachments for delete to authent
 -- 変更の回覧: the changes made directly (by people, an import or SQL) become a request of type 'change' for
 -- everyone (replaces the お知らせ of kind 'change' of 2026-11-03). p_ref (2026-12-02): the record changed,
 -- {table, id}, kept in payload.refs so that the 申請書 opens it (up to 50 per request).
-drop function if exists public.record_change(text, integer, text, text, text);
 create or replace function public.record_change(p_group text, p_year integer, p_title text, p_url text, p_line text, p_ref jsonb default null)
 returns void language plpgsql security definer set search_path = public as $$
 declare
