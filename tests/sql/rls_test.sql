@@ -554,7 +554,24 @@ begin
   if (select body from public.workflow_requests where key like 'change:reports:%') <> '報告：はる 1/25 79,560円（1月分）' then
     raise exception 'deposit report: %', (select body from public.workflow_requests where key like 'change:reports:%');
   end if;
+  -- the 申請書 opens the report itself and the month of the transfer
+  if (select row(title, url, payload -> 'refs') from public.workflow_requests where key like 'change:reports:%')
+     is distinct from row('はるが入金を報告しました'::text, '#/flow/member/2031-01'::text,
+                          jsonb_build_array(jsonb_build_object('table', 'deposit_reports', 'id', (select id from public.deposit_reports where paid_on = '2031-01-25')))) then
+    raise exception 'deposit report request: %', (select row_to_json(x) from public.workflow_requests x where key like 'change:reports:%');
+  end if;
+  if (select payload -> 'refs' -> 0 ->> 'table' from public.workflow_requests where key like 'change:entries:%') <> 'shared_entries' then
+    raise exception 'entry change refs: %', (select payload from public.workflow_requests where key like 'change:entries:%');
+  end if;
   delete from public.deposit_reports where paid_on = '2031-01-25';
+  -- the same person's changes within 10 minutes stay one request: the refs and the history grow
+  if (select jsonb_array_length(payload -> 'refs') from public.workflow_requests where key like 'change:reports:%') <> 2 then
+    raise exception 'refs after a second change: %', (select payload from public.workflow_requests where key like 'change:reports:%');
+  end if;
+  if (select array_agg(e.action order by e.created_at) from public.workflow_events e join public.workflow_requests r on r.id = e.request_id
+      where r.key like 'change:reports:%') <> array['submitted', 'changed'] then
+    raise exception 'change history: %', (select array_agg(e.action) from public.workflow_events e join public.workflow_requests r on r.id = e.request_id where r.key like 'change:reports:%');
+  end if;
   -- people never write requests or replies directly
   begin insert into public.workflow_requests (type_key, title) values ('circular', 'x'); raise exception 'request written directly';
   exception when insufficient_privilege then null; end;
@@ -623,6 +640,103 @@ begin
   begin insert into public.workflow_attachments (request_id, path, thumb_path) values (rid, 'requests/e.jpg', 'requests/e_t.jpg'); raise exception 'attached to a decided request';
   exception when insufficient_privilege then null; end;
   if (select count(*) from public.workflow_attachments where request_id = rid) <> 3 then raise exception 'attachments changed after the decision'; end if;
+end $$;
+
+-- 申請書 (2026-12-02): a number, a history with comments, 差し戻し (with a reason) and 再申請 by the applicant
+select pg_temp.login('adv@example.com');
+do $$
+declare
+  rid uuid;
+  first_seq bigint;
+begin
+  rid := public.wf_submit('proposal', '旅行の予約', '1泊2日', '{}', null);
+  select seq into first_seq from public.workflow_requests where id = rid;
+  if first_seq is null then raise exception 'a request has no number'; end if;
+  if (select seq from public.workflow_requests where id = public.wf_submit('circular', '番号のテスト', null, '{}', null)) <= first_seq then
+    raise exception 'numbers do not grow';
+  end if;
+  if (select array_agg(action order by created_at) from public.workflow_events where request_id = rid) <> array['submitted'] then
+    raise exception 'history of a new request: %', (select array_agg(action) from public.workflow_events where request_id = rid);
+  end if;
+  begin insert into public.workflow_events (request_id, action) values (rid, 'approved'); raise exception 'history written directly';
+  exception when insufficient_privilege then null; end;
+  perform pg_catalog.set_config('test.rid3', rid::text, false);
+end $$;
+select pg_temp.login('owner@example.com');
+do $$
+declare
+  rid uuid := current_setting('test.rid3')::uuid;
+begin
+  begin perform public.wf_reply(rid, 'returned', '  '); raise exception 'sent back without a reason';
+  exception when invalid_parameter_value then null; end;
+  if public.wf_reply(rid, 'returned', '日程を書いてください') <> 'returned' then raise exception 'not sent back'; end if;
+  if (select status from public.workflow_requests where id = rid) <> 'returned' then raise exception 'status after 差し戻し'; end if;
+  begin perform public.wf_reply(rid, 'approved', null); raise exception 'answered a request that was sent back';
+  exception when invalid_parameter_value then null; end;
+  begin perform public.wf_resubmit(rid, 'x', null, '{}', null); raise exception 'someone else sent it again';
+  exception when insufficient_privilege then null; end;
+  perform public.wf_comment(rid, '急ぎではありません');
+  begin perform public.wf_comment(rid, ''); raise exception 'an empty comment';
+  exception when invalid_parameter_value then null; end;
+end $$;
+select pg_temp.login('member@example.com');
+do $$ begin
+  -- not on the request (and not an administrator): no comment
+  if not public.is_admin() and not exists (select 1 from public.workflow_requests where id = current_setting('test.rid3')::uuid and public.current_member_id() = any (approvers)) then
+    begin perform public.wf_comment(current_setting('test.rid3')::uuid, 'x'); raise exception 'a comment from outside';
+    exception when insufficient_privilege then null; end;
+  end if;
+end $$;
+select pg_temp.login('adv@example.com');
+do $$
+declare
+  rid uuid := current_setting('test.rid3')::uuid;
+begin
+  -- while it was sent back, the applicant may change the attachments
+  insert into public.workflow_attachments (request_id, path, thumb_path) values (rid, 'requests/r.jpg', 'requests/r_t.jpg');
+  begin perform public.wf_resubmit(rid, ' ', null, '{}', null); raise exception 'sent again without a title';
+  exception when invalid_parameter_value then null; end;
+  perform public.wf_resubmit(rid, '旅行の予約（日程つき）', '1泊2日・3/20〜21', '{}', '日程を書きました');
+  if (select row(status, title, body, pushed_at is null, result_pushed_at is null) from public.workflow_requests where id = rid)
+     is distinct from row('open'::text, '旅行の予約（日程つき）'::text, '1泊2日・3/20〜21'::text, true, true) then
+    raise exception 'after 再申請: %', (select row_to_json(x) from public.workflow_requests x where id = rid);
+  end if;
+  if exists (select 1 from public.workflow_replies where request_id = rid) then raise exception 'earlier answers still count'; end if;
+  if (select array_agg(action order by created_at) from public.workflow_events where request_id = rid)
+     <> array['submitted', 'returned', 'commented', 'resubmitted'] then
+    raise exception 'history: %', (select array_agg(action order by created_at) from public.workflow_events where request_id = rid);
+  end if;
+  if (select comment from public.workflow_events where request_id = rid and action = 'returned') <> '日程を書いてください' then raise exception 'the reason is not kept'; end if;
+  begin perform public.wf_resubmit(rid, 'y', null, '{}', null); raise exception 'sent again while it waits';
+  exception when invalid_parameter_value then null; end;
+end $$;
+select pg_temp.login('owner@example.com');
+do $$
+declare
+  rid uuid := current_setting('test.rid3')::uuid;
+begin
+  if public.wf_reply(rid, 'approved', null) <> (select case when cardinality(approvers) = 1 then 'done' else 'open' end from public.workflow_requests where id = rid) then
+    raise exception 'answer after 再申請';
+  end if;
+  -- a request sent back can be withdrawn by the applicant
+  perform pg_catalog.set_config('test.rid4', public.wf_submit('proposal', '取り下げのテスト', null, '{}', null)::text, false);
+end $$;
+select pg_temp.login('adv@example.com');
+do $$
+declare
+  rid uuid := current_setting('test.rid4')::uuid;
+begin
+  perform public.wf_reply(rid, 'returned', '理由');
+  if (select status from public.workflow_requests where id = rid) <> 'returned' then raise exception 'not sent back (2)'; end if;
+end $$;
+select pg_temp.login('owner@example.com');
+do $$
+declare
+  rid uuid := current_setting('test.rid4')::uuid;
+begin
+  perform public.wf_withdraw(rid);
+  if (select status from public.workflow_requests where id = rid) <> 'withdrawn' then raise exception 'a request sent back was not withdrawn'; end if;
+  if not exists (select 1 from public.workflow_events where request_id = rid and action = 'withdrawn') then raise exception 'withdrawal not in the history'; end if;
 end $$;
 
 -- 家事の実施 and 個人間の支払い: the assignee asks the one who pays; approved = counted at the chore's value

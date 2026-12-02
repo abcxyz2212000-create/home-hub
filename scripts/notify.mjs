@@ -25,6 +25,9 @@ const LOG_RETENTION_DAYS = 400;
 const NOTICE_RETENTION_DAYS = 365; // お知らせ are kept for a year
 const DEFAULT_HOUR = 8;
 const SHARED_REMIND_DAY = 25; // monthly shared account reminder from this day of the month (sent once per month)
+// ワークフロー: a push opens the request's 申請書; the title of a result told to the applicant
+const requestUrl = (id) => `#/workflow/r/${id}`;
+const RESULT_LABEL = { done: '承認されました', rejected: '却下されました', cancelled: '取り消されました', returned: '差し戻されました' };
 
 // The environment: process.env when run by Node, the values given to run…() when run elsewhere
 // (the Supabase Edge Function).
@@ -175,13 +178,15 @@ async function main() {
     reports = reportsDue(today, lastImports(settings, newest));
   }
 
-  // ワークフロー: open requests and who answered them
-  const [openRequests, replies] = await Promise.all([
-    db.select('workflow_requests', '&status=eq.open'),
+  // ワークフロー: waiting and sent back requests and who answered them
+  const [activeRequests, replies] = await Promise.all([
+    db.select('workflow_requests', '&status=in.(open,returned)'),
     db.select('workflow_replies', ''),
   ]);
-  const waitingFor = (g) => openRequests.filter((r) => (r.approvers || []).includes(g) && r.applicant !== g
-    && !replies.some((x) => x.request_id === r.id && x.member_id === g));
+  const openRequests = activeRequests.filter((r) => r.status === 'open');
+  // what waits for this person: an answer, or correcting what was sent back to them (差し戻し)
+  const waitingFor = (g) => activeRequests.filter((r) => (r.status === 'returned' ? r.applicant === g
+    : (r.approvers || []).includes(g) && r.applicant !== g && !replies.some((x) => x.request_id === r.id && x.member_id === g)));
 
   let shared = null;
   const sharedData = async () => {
@@ -270,23 +275,36 @@ async function main() {
     return m ? (m.nickname || m.name) : null;
   };
   const devicesOf = (ids) => subscriptions.filter((sub) => ids.includes(sub.member_id));
-  // ワークフロー: a new request goes to those who answer it (not to who made it); a result to who made it;
-  // a cancelled 家事の実施 or 支払い to those who had answered. Titles and names never go to the log.
+  // ワークフロー: a new (or sent again) request goes to those who answer it (not to who made it); a result or a
+  // 差し戻し to who made it; a cancelled 家事の実施 or 支払い to those who had answered; a comment to the others
+  // on the request. Each opens its 申請書. Titles, comments and names never go to the log.
   for (const r of openRequests.filter((x) => !x.pushed_at)) {
     const to = (r.approvers || []).filter((id) => id !== r.applicant);
     const from = nickOf(r.applicant);
-    const delivered = await sendTo(devicesOf(to), { title: r.type_key === 'change' ? '確認待ち' : '承認待ち', body: `${from ? `${from}より：` : ''}${r.title}`.slice(0, 200), url: '#/workflow', tag: `wf:${r.id}` });
+    const delivered = await sendTo(devicesOf(to), { title: r.type_key === 'change' ? '確認待ち' : '承認待ち', body: `${from ? `${from}より：` : ''}${r.title}`.slice(0, 200), url: requestUrl(r.id), tag: `wf:${r.id}` });
     await db.update('workflow_requests', `id=eq.${r.id}`, { pushed_at: nowIso });
     console.log(`- request: delivered to ${delivered} device(s)`);
   }
-  const decided = await db.select('workflow_requests', '&status=in.(done,rejected,cancelled)&result_pushed_at=is.null');
+  const decided = await db.select('workflow_requests', '&status=in.(done,rejected,cancelled,returned)&result_pushed_at=is.null');
   for (const r of decided) {
     const cancelled = r.status === 'cancelled';
     const to = cancelled ? (r.approvers || []) : (r.type_key === 'change' || !r.applicant ? [] : [r.applicant]);
-    const label = r.status === 'done' ? '承認されました' : r.status === 'rejected' ? '却下されました' : '取り消されました';
-    const delivered = to.length ? await sendTo(devicesOf(to), { title: label, body: r.title.slice(0, 200), url: '#/workflow', tag: `wf:${r.id}` }) : 0;
+    const delivered = to.length ? await sendTo(devicesOf(to), { title: RESULT_LABEL[r.status], body: r.title.slice(0, 200), url: requestUrl(r.id), tag: `wf:${r.id}` }) : 0;
     await db.update('workflow_requests', `id=eq.${r.id}`, { result_pushed_at: nowIso });
     if (to.length) console.log(`- result: delivered to ${delivered} device(s)`);
+  }
+  const comments = await db.select('workflow_events', '&action=eq.commented&pushed_at=is.null');
+  if (comments.length) {
+    const ids = [...new Set(comments.map((e) => e.request_id))];
+    const requests = await db.select('workflow_requests', `&id=in.(${ids.join(',')})`);
+    for (const e of comments) {
+      const r = requests.find((x) => x.id === e.request_id);
+      const to = r ? [...new Set([r.applicant, ...(r.approvers || [])])].filter((id) => id && id !== e.member_id) : [];
+      const from = nickOf(e.member_id);
+      const delivered = to.length ? await sendTo(devicesOf(to), { title: 'コメント', body: `${from ? `${from}より：` : ''}${r.title}`.slice(0, 200), url: requestUrl(r.id), tag: `wf:${r.id}:c` }) : 0;
+      await db.update('workflow_events', `id=eq.${e.id}`, { pushed_at: nowIso });
+      if (to.length) console.log(`- comment: delivered to ${delivered} device(s)`);
+    }
   }
   // 問いかけ: at the chosen hour, ask the assignee of a chore done for its price whether they do it today
   const promptChores = (await db.select('chores', '&status=eq.active&prompt_hour=not.is.null&paid_by=not.is.null&assignee_type=eq.member'))

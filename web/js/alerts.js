@@ -48,9 +48,9 @@ export function householdAlert(ym, c) {
   };
 }
 
-// Changes of the budget, the ratios or the records that the person has not confirmed (every day until they do).
+// Requests waiting for the person's answer, or sent back to them to correct (every day until they act).
 export function confirmAlert(count) {
-  return { title: '承認・確認待ち', body: `あなたの返事を待っているものが${count}件あります。「承認・確認」で内容を見て返事をしてください。` };
+  return { title: '承認・確認待ち', body: `あなたの返事・対応を待っているものが${count}件あります。「承認・確認」で申請書を開いて対応してください。` };
 }
 
 // The daily question of a chore done for its price (one tap: はい / いいえ).

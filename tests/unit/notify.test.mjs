@@ -129,7 +129,7 @@ test('daily run sends each due notification once and removes expired devices', a
     const changeRun = await run('node', [SCRIPT], { env: { ...env, NOTIFY_HOUR: '3' } });
     assert.doesNotMatch(changeRun.stdout + changeRun.stderr, /170,210|負担額|2027年/, 'requests never appear in public logs');
     const haruNew = decrypt(mock.pushes.filter((p) => p.id === 'dev3').at(-1).body, ua, auth);
-    assert.deepEqual([haruNew.title, haruNew.body, haruNew.url], ['確認待ち', '2027年の予算・負担率が変わりました', '#/workflow']);
+    assert.deepEqual([haruNew.title, haruNew.body, haruNew.url], ['確認待ち', '2027年の予算・負担率が変わりました', '#/workflow/r/w1'], 'opens its 申請書');
     assert.ok(mock.db.workflow_requests.find((r) => r.id === 'w1').pushed_at);
     const nextDay = fromDayNumber(toDayNumber(todayJST()) + 1);
     await run('node', [SCRIPT], { env: { ...env, NOTIFY_DATE: nextDay, NOTIFY_HOUR: '22' } });
@@ -140,6 +140,22 @@ test('daily run sends each due notification once and removes expired devices', a
     mock.db.workflow_requests.push({ id: 'w2', type_key: 'proposal', applicant: 'm-shin', title: '洗濯機を買い替えたい', body: '', approvers: ['m-haru'], status: 'done', pushed_at: nowIsoT, result_pushed_at: null, created_at: nowIsoT });
     await run('node', [SCRIPT], { env: { ...env, NOTIFY_DATE: nextDay, NOTIFY_HOUR: '22' } });
     assert.deepEqual(decrypt(mock.pushes.filter((p) => p.id === 'dev2').at(-1).body, ua, auth).title, '承認されました', 'the result goes to who made it');
+    // 差し戻し goes to who made it, and waits for them (reminder) until they send it again; a comment goes
+    // to the others on the request, once
+    mock.db.workflow_requests.push({ id: 'w4', type_key: 'proposal', applicant: 'm-shin', title: '旅行の予約', body: '', approvers: ['m-haru'], status: 'returned', pushed_at: nowIsoT, result_pushed_at: null, created_at: nowIsoT });
+    mock.db.workflow_events.push({ id: 'e1', request_id: 'w4', member_id: 'm-haru', action: 'commented', comment: '日程は？', pushed_at: null, created_at: nowIsoT });
+    const beforeReturn = { shin: mock.pushes.filter((p) => p.id === 'dev2').length, haru: mock.pushes.filter((p) => p.id === 'dev3').length };
+    const returnRun = await run('node', [SCRIPT], { env: { ...env, NOTIFY_DATE: nextDay, NOTIFY_HOUR: '22' } });
+    assert.doesNotMatch(returnRun.stdout + returnRun.stderr, /日程|旅行/, 'comments never appear in public logs');
+    const shinGot = mock.pushes.filter((p) => p.id === 'dev2').slice(beforeReturn.shin).map((p) => decrypt(p.body, ua, auth));
+    assert.deepEqual(shinGot.map((p) => [p.title, p.url]), [['差し戻されました', '#/workflow/r/w4'], ['コメント', '#/workflow/r/w4']]);
+    assert.equal(mock.pushes.filter((p) => p.id === 'dev3').length, beforeReturn.haru, 'not to the one who commented');
+    assert.ok(mock.db.workflow_events.find((e) => e.id === 'e1').pushed_at);
+    const dayAfterNext = fromDayNumber(toDayNumber(todayJST()) + 2);
+    await run('node', [SCRIPT], { env: { ...env, NOTIFY_DATE: dayAfterNext, NOTIFY_HOUR: '22' } });
+    const shinLater = mock.pushes.filter((p) => p.id === 'dev2').slice(beforeReturn.shin + 2).map((p) => decrypt(p.body, ua, auth));
+    assert.ok(shinLater.some((p) => p.title === '承認・確認待ち' && /1件/.test(p.body)), 'しん is reminded to correct it');
+    assert.ok(!shinLater.some((p) => p.title === 'コメント'), 'a comment is pushed once');
 
     // 問いかけ: at the chore's hour the assignee is asked once a day, unless they already answered
     mock.db.chores.push({ id: 'cook', name: '夕ご飯づくり', status: 'active', cycle: 'day', schedule: [], assignee_type: 'member', assignee_id: 'm-haru', paid_by: 'm-shin', prompt_hour: 17 });
