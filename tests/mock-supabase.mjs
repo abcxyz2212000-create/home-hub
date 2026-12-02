@@ -18,7 +18,7 @@ const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '
 const DEFAULTS = {
   status: 'active', links: [], tags: [], notify_days: {}, mf_linked: false, family_card: false, etc_card: false, auto_renew: false, shared_cost: false, price_history: [],
 };
-const TABLES = ['accounts', 'cards', 'contracts', 'items', 'memberships', 'item_photos', 'settings', 'push_subscriptions', 'notification_log', 'members', 'audit_log', 'chores', 'shared_rules', 'shared_entries', 'transactions', 'deposit_reports', 'shared_attachments', 'account_balances', 'budgets', 'budget_years', 'budget_attachments', 'notices', 'notice_reads', 'workflow_types', 'workflow_requests', 'workflow_replies', 'chore_records', 'person_payments', 'workflow_attachments'];
+const TABLES = ['accounts', 'cards', 'contracts', 'items', 'memberships', 'item_photos', 'settings', 'push_subscriptions', 'notification_log', 'members', 'audit_log', 'chores', 'shared_rules', 'shared_entries', 'transactions', 'deposit_reports', 'shared_attachments', 'account_balances', 'budgets', 'budget_years', 'budget_attachments', 'notices', 'notice_reads', 'workflow_types', 'workflow_requests', 'workflow_replies', 'chore_records', 'person_payments', 'workflow_attachments', 'workflow_events'];
 const TABLE_DEFAULTS = {
   members: { role: 'member', active: true, email: null, nickname: null, transfer_names: null, gender: null, notify_hour: null, birth_year: null },
   settings: {}, notification_log: {}, push_subscriptions: {}, audit_log: {},
@@ -33,6 +33,7 @@ const TABLE_DEFAULTS = {
   notice_reads: { hidden: false, acked_at: null },
   workflow_requests: { key: null, applicant: null, body: '', payload: {}, approvers: [], status: 'open', url: null, decided_at: null, pushed_at: null, result_pushed_at: null },
   workflow_replies: { comment: null },
+  workflow_events: { member_id: null, comment: null, pushed_at: null },
   chore_records: { cancelled_at: null, request_id: null },
   person_payments: { cancelled_at: null, chore_id: null, memo: null, request_id: null },
   transactions: { contract_id: null, account_id: null, card_id: null, memo: null, counted: true, transfer: false, personal_member_id: null, needs_review: false, settled_entry_id: null, deposit_entry_id: null, deposit_ignored: false },
@@ -173,8 +174,9 @@ export function createMock() {
       return send(res, 204);
     }
 
-    // ワークフロー: a simplified copy of wf_submit / wf_reply / wf_withdraw in supabase/schema.sql
-    if (['/rest/v1/rpc/wf_submit', '/rest/v1/rpc/wf_reply', '/rest/v1/rpc/wf_withdraw'].includes(url.pathname)) {
+    // ワークフロー: a simplified copy of wf_submit / wf_reply / wf_withdraw / wf_resubmit / wf_comment in
+    // supabase/schema.sql (with the history in workflow_events)
+    if (['/rest/v1/rpc/wf_submit', '/rest/v1/rpc/wf_reply', '/rest/v1/rpc/wf_withdraw', '/rest/v1/rpc/wf_resubmit', '/rest/v1/rpc/wf_comment'].includes(url.pathname)) {
       const user = tokens.get(bearer);
       const me = user && db.members.find((x) => x.email === user.email && x.active);
       if (!me) return send(res, 403, { code: '42501', message: 'not a member' });
@@ -183,51 +185,90 @@ export function createMock() {
       const nickOf = (id) => { const m = db.members.find((x) => x.id === id); return m ? (m.nickname || m.name) : '?'; };
       const md = (d) => `${Number(d.slice(5, 7))}/${Number(d.slice(8, 10))}`;
       const yenT = (v) => `${v < 0 ? '−' : ''}${Math.abs(v).toLocaleString('ja-JP')}円`;
-      if (url.pathname.endsWith('wf_submit')) {
-        const t = db.workflow_types.find((x) => x.key === args.p_type) || { key: args.p_type, generic: ['circular', 'proposal'].includes(args.p_type) };
-        let payload = args.p_payload || {};
+      const log = (r, action, comment) => db.workflow_events.push({ id: crypto.randomUUID(), request_id: r.id, member_id: me.id, action,
+        comment: (comment || '').trim() || null, created_at: new Date().toISOString(), pushed_at: action === 'commented' ? null : nowIso });
+      // the content of a request (wf_prepare); returns { error } or { title, body, payload, approvers, status }
+      const prepare = (type, rawTitle, rawBody, rawPayload, wanted, self) => {
+        const t = db.workflow_types.find((x) => x.key === type) || { key: type, generic: ['circular', 'proposal'].includes(type) };
+        let payload = rawPayload || {};
         let approvers;
-        let title = (args.p_title || '').trim();
+        let title = (rawTitle || '').trim();
         let status = 'open';
         if (t.generic) {
-          if (!title) return send(res, 400, { code: '22023', message: 'title required' });
-          approvers = db.members.filter((m) => m.active && m.email && m.id !== me.id && (!(args.p_approvers || []).length || args.p_approvers.includes(m.id))).map((m) => m.id);
-        } else if (args.p_type === 'chore_done') {
+          if (!title) return { error: [400, '22023', 'title required'] };
+          approvers = db.members.filter((m) => m.active && m.email && m.id !== me.id && (!(wanted || []).length || wanted.includes(m.id))).map((m) => m.id);
+          payload = {};
+        } else if (type === 'chore_done') {
           const c = db.chores.find((x) => x.id === payload.chore_id && x.status === 'active');
-          if (!c || !c.paid_by || !c.assignee_id) return send(res, 400, { code: '22023', message: 'not a chore done for its price' });
-          if (c.assignee_id !== me.id && me.role !== 'admin') return send(res, 403, { code: '42501', message: 'only the assignee asks' });
-          if (db.workflow_requests.some((r) => r.type_key === 'chore_done' && r.payload.chore_id === c.id && r.payload.date === payload.date
-            && (['open', 'done'].includes(r.status) || (r.status === 'withdrawn' && r.payload.skip)))) return send(res, 409, { code: '23505', message: 'already answered for this day' });
+          if (!c || !c.paid_by || !c.assignee_id) return { error: [400, '22023', 'not a chore done for its price'] };
+          if (c.assignee_id !== me.id && me.role !== 'admin') return { error: [403, '42501', 'only the assignee asks'] };
+          if (db.workflow_requests.some((r) => r.id !== self && r.type_key === 'chore_done' && r.payload.chore_id === c.id && r.payload.date === payload.date
+            && (['open', 'returned', 'done'].includes(r.status) || (r.status === 'withdrawn' && r.payload.skip)))) return { error: [409, '23505', 'already answered for this day'] };
           const value = Math.round(c.cycle === 'adhoc' ? Number(c.points_override || 0) : (Number(c.minutes || 0) / 60) * 1000 * Number(c.adjust || 1));
           payload = { chore_id: c.id, date: payload.date, skip: Boolean(payload.skip), member_id: c.assignee_id, payer_id: c.paid_by, value };
           approvers = [c.paid_by];
           title = payload.skip ? `${nickOf(c.assignee_id)}「${c.name}」は今日はやりません（${md(payload.date)}）` : `${nickOf(c.assignee_id)}「${c.name}」をやります（${md(payload.date)}）`;
           if (payload.skip) status = 'withdrawn';
-        } else if (args.p_type === 'payment') {
+        } else if (type === 'payment') {
           payload = { from: payload.from || me.id, to: payload.to, amount: Number(payload.amount), paid_on: payload.paid_on, chore_id: payload.chore_id || null, memo: payload.memo || '' };
           approvers = [payload.to];
           title = `${nickOf(payload.from)}から${nickOf(payload.to)}へ ${yenT(payload.amount)}を払いました（${md(payload.paid_on)}）`;
-        } else return send(res, 403, { code: '42501', message: 'this type is not started by hand' });
-        const row = { id: crypto.randomUUID(), type_key: args.p_type, key: null, applicant: me.id, title, body: args.p_body || payload.memo || '', payload, approvers, status,
-          url: '#/workflow', created_at: nowIso, updated_at: nowIso, decided_at: status === 'open' ? null : nowIso, pushed_at: null, result_pushed_at: null };
+        } else return { error: [403, '42501', 'this type is not started by hand'] };
+        return { title, body: payload.memo || rawBody || '', payload, approvers, status };
+      };
+      const fail = ([status, code, message]) => send(res, status, { code, message });
+      if (url.pathname.endsWith('wf_submit')) {
+        const p = prepare(args.p_type, args.p_title, args.p_body, args.p_payload, args.p_approvers, null);
+        if (p.error) return fail(p.error);
+        const seq = db.workflow_requests.reduce((n, x) => Math.max(n, Number(x.seq) || 0), 0) + 1;
+        const row = { id: crypto.randomUUID(), seq, type_key: args.p_type, key: null, applicant: me.id, title: p.title, body: p.body, payload: p.payload, approvers: p.approvers, status: p.status,
+          url: '#/workflow', created_at: nowIso, updated_at: nowIso, decided_at: p.status === 'open' ? null : nowIso, pushed_at: null, result_pushed_at: null };
         db.workflow_requests.push(row);
+        log(row, 'submitted');
+        if (p.status === 'withdrawn') log(row, 'withdrawn');
         return send(res, 200, JSON.stringify(row.id));
       }
       const r = db.workflow_requests.find((x) => x.id === args.p_request);
       if (!r) return send(res, 400, { code: '22023', message: 'no such request' });
+      if (url.pathname.endsWith('wf_comment')) {
+        if (!(r.applicant === me.id || (r.approvers || []).includes(me.id) || me.role === 'admin')) return send(res, 403, { code: '42501', message: 'not asked' });
+        if (!(args.p_comment || '').trim()) return send(res, 400, { code: '22023', message: 'comment required' });
+        log(r, 'commented', args.p_comment);
+        return send(res, 204);
+      }
+      if (url.pathname.endsWith('wf_resubmit')) {
+        if (r.applicant !== me.id && me.role !== 'admin') return send(res, 403, { code: '42501', message: 'not yours' });
+        if (r.status !== 'returned') return send(res, 400, { code: '22023', message: 'not sent back' });
+        const p = prepare(r.type_key, args.p_title, args.p_body, args.p_payload, r.approvers, r.id);
+        if (p.error) return fail(p.error);
+        Object.assign(r, { title: p.title, body: p.body, payload: p.payload, approvers: p.approvers, status: 'open', decided_at: null, pushed_at: null, result_pushed_at: null, updated_at: nowIso });
+        db.workflow_replies = db.workflow_replies.filter((x) => x.request_id !== r.id);
+        log(r, 'resubmitted', args.p_comment);
+        return send(res, 204);
+      }
       if (url.pathname.endsWith('wf_withdraw')) {
         if (r.applicant !== me.id && me.role !== 'admin') return send(res, 403, { code: '42501', message: 'not yours' });
-        if (r.status === 'open') Object.assign(r, { status: 'withdrawn', decided_at: nowIso });
-        else if (r.status === 'done') {
+        if (['open', 'returned'].includes(r.status)) {
+          Object.assign(r, { status: 'withdrawn', decided_at: nowIso });
+          log(r, 'withdrawn');
+        } else if (r.status === 'done') {
           Object.assign(r, { status: 'cancelled', decided_at: nowIso, result_pushed_at: null });
           for (const x of [...db.chore_records, ...db.person_payments]) if (x.request_id === r.id) x.cancelled_at = nowIso;
+          log(r, 'cancelled');
         }
         return send(res, 204);
       }
       if (!(r.approvers || []).includes(me.id)) return send(res, 403, { code: '42501', message: 'not asked' });
       if (r.status !== 'open') return send(res, 400, { code: '22023', message: 'already decided' });
+      if (args.p_reply === 'returned') {
+        if (!(args.p_comment || '').trim()) return send(res, 400, { code: '22023', message: 'comment required' });
+        Object.assign(r, { status: 'returned', updated_at: nowIso, result_pushed_at: null });
+        log(r, 'returned', args.p_comment);
+        return send(res, 200, JSON.stringify('returned'));
+      }
       db.workflow_replies = db.workflow_replies.filter((x) => !(x.request_id === r.id && x.member_id === me.id));
       db.workflow_replies.push({ request_id: r.id, member_id: me.id, reply: args.p_reply, comment: args.p_comment || null, replied_at: nowIso });
+      log(r, args.p_reply, args.p_comment);
       if (args.p_reply === 'rejected') {
         Object.assign(r, { status: 'rejected', decided_at: nowIso });
         return send(res, 200, JSON.stringify('rejected'));
@@ -335,7 +376,8 @@ export function createMock() {
   // Static server for web/. config.js and the CSP are rewritten to point at the mock API.
   const staticServer = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
-    const rel = normalize(decodeURIComponent(url.pathname)).replace(/^[/\\]+/, '') || 'index.html';
+    // '/' separators also on Windows, where normalize() returns backslashes
+    const rel = normalize(decodeURIComponent(url.pathname)).replace(/\\/g, '/').replace(/^\/+/, '') || 'index.html';
     if (rel.includes('..')) return send(res, 400, 'bad path');
     const apiUrl = `http://127.0.0.1:${apiServer.address().port}`;
     if (rel === 'js/config.js') {

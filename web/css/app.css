@@ -542,8 +542,10 @@ details > summary { cursor: pointer; color: var(--muted); font-size: 0.9rem; }
 .tag-deposit { margin-left: 0.4rem; font-size: 0.7rem; vertical-align: middle; background: var(--accent-soft); color: var(--accent); }
 
 /* ---------------------------------------------------------------- money page tabs */
-.tabs { display: flex; gap: 0.25rem; border-bottom: 2px solid var(--line); margin: 1.2rem 0 0.75rem; overflow-x: auto; }
-.tabs .tab { flex: 1 1 auto; text-align: center; font-size: 0.92rem; padding: 0.55rem 0.45rem; text-decoration: none; color: var(--muted); font-weight: 600; border-bottom: 3px solid transparent; margin-bottom: -2px; white-space: nowrap; }
+/* the base line is an inset shadow (not a border) so the active tab's underline covers it without overflowing:
+   an overflowing tab row showed a vertical scrollbar */
+.tabs { display: flex; gap: 0.25rem; box-shadow: inset 0 -2px 0 var(--line); margin: 1.2rem 0 0.75rem; overflow-x: auto; overflow-y: hidden; }
+.tabs .tab { flex: 1 1 auto; text-align: center; font-size: 0.92rem; padding: 0.55rem 0.45rem; text-decoration: none; color: var(--muted); font-weight: 600; border-bottom: 3px solid transparent; white-space: nowrap; }
 .tabs .tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .tabs .tab:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .period-bar { margin-bottom: 0.75rem; }
@@ -776,6 +778,30 @@ details.chore-group > summary { cursor: pointer; list-style: revert; }
 .ack-status .waiting { color: var(--critical-ink); font-weight: 600; }
 .wf-comment { margin: 0.3rem 0; }
 .wf-actions { margin-top: 0.3rem; }
+/* 申請書 (2026-12-02) */
+.tag-status.status-returned { color: var(--warning-ink); border-color: var(--warning-ink); background: var(--warning-soft); }
+.wf-title { color: inherit; overflow-wrap: anywhere; }
+.wf-body-clip { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+.wf-returned { margin: 0.25rem 0; padding: 0.3rem 0.5rem; border-radius: 6px; background: var(--warning-soft); color: var(--warning-ink); overflow-wrap: anywhere; }
+.wf-tools { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; margin-bottom: 0.4rem; }
+.wf-tools input[type="search"] { flex: 1 1 12rem; min-width: 0; }
+.wf-doc-title { margin: 0.4rem 0; overflow-wrap: anywhere; }
+.wf-meta { display: grid; grid-template-columns: auto 1fr; gap: 0.25rem 0.75rem; margin: 0.4rem 0; align-items: baseline; }
+.wf-meta dt { color: var(--muted); font-size: 0.9rem; white-space: nowrap; }
+.wf-meta dd { margin: 0; overflow-wrap: anywhere; }
+.card.wf-guide { background: var(--notice-bg); }
+.wf-guide h2 { font-size: 1rem; }
+.wf-sub { font-size: 0.95rem; margin: 0.75rem 0 0.3rem; }
+.wf-refs, .wf-route, .wf-history { list-style: none; padding: 0; margin: 0.3rem 0; }
+.wf-refs li, .wf-route li { padding: 0.35rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.wf-refs li:last-child, .wf-route li:last-child { border-bottom: 0; }
+.wf-route .waiting { color: var(--critical-ink); font-weight: 600; }
+.wf-route .not-acked { color: var(--critical-ink); }
+.wf-history li { padding: 0.4rem 0 0.4rem 0.8rem; border-left: 2px solid var(--line); margin-left: 0.3rem; }
+.wf-event-head { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: baseline; }
+.wf-event-action { font-weight: 700; }
+.wf-event-returned .wf-event-action, .wf-event-rejected .wf-event-action { color: var(--critical-ink); }
+.wf-event-commented { border-left-color: var(--accent) !important; }
 .reward-card .actions { margin-top: 0.5rem; }
 
 /* 個人間の支払い (2026-11-15) */
