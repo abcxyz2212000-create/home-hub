@@ -673,14 +673,17 @@ begin
   if (select status from public.workflow_requests where id = rid) <> 'returned' then raise exception 'status after 差し戻し'; end if;
   begin perform public.wf_reply(rid, 'approved', null); raise exception 'answered a request that was sent back';
   exception when invalid_parameter_value then null; end;
-  begin perform public.wf_resubmit(rid, 'x', null, '{}', null); raise exception 'someone else sent it again';
-  exception when insufficient_privilege then null; end;
   perform public.wf_comment(rid, '急ぎではありません');
   begin perform public.wf_comment(rid, ''); raise exception 'an empty comment';
   exception when invalid_parameter_value then null; end;
 end $$;
 select pg_temp.login('member@example.com');
 do $$ begin
+  -- not the applicant (and not an administrator, who may): not sent again
+  if not public.is_admin() then
+    begin perform public.wf_resubmit(current_setting('test.rid3')::uuid, 'x', null, '{}', null); raise exception 'someone else sent it again';
+    exception when insufficient_privilege then null; end;
+  end if;
   -- not on the request (and not an administrator): no comment
   if not public.is_admin() and not exists (select 1 from public.workflow_requests where id = current_setting('test.rid3')::uuid and public.current_member_id() = any (approvers)) then
     begin perform public.wf_comment(current_setting('test.rid3')::uuid, 'x'); raise exception 'a comment from outside';
