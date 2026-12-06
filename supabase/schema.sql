@@ -1335,17 +1335,22 @@ begin
     end if;
     if c.assignee_id <> me and not public.is_admin() then raise exception 'only the assignee asks' using errcode = '42501'; end if;
     if (v_payload ->> 'date') !~ '^\d{4}-\d{2}-\d{2}$' then raise exception 'date required' using errcode = '22023'; end if;
-    -- one answer a day: a waiting, sent back or done request, or a 「いいえ」 (no one asks again that day)
+    -- one 申請書 a day (waiting, sent back or done). A 「いいえ」 only stops the daily question: it blocks another
+    -- 「いいえ」, not a 申請書 for that day (the assignee did it after all, 2026-12-07).
     if exists (select 1 from public.workflow_requests r where r.type_key = 'chore_done'
                and r.payload ->> 'chore_id' = c.id::text and r.payload ->> 'date' = v_payload ->> 'date'
                and (p_self is null or r.id <> p_self)
-               and (r.status in ('open', 'returned', 'done') or (r.status = 'withdrawn' and (r.payload ->> 'skip')::boolean is true))) then
+               and (r.status in ('open', 'returned', 'done')
+                    or (coalesce((v_payload ->> 'skip')::boolean, false) and r.status = 'withdrawn' and (r.payload ->> 'skip')::boolean is true))) then
       raise exception 'already answered for this day' using errcode = '23505';
     end if;
     o_payload := jsonb_build_object('chore_id', c.id, 'date', v_payload ->> 'date', 'skip', coalesce((v_payload ->> 'skip')::boolean, false),
       'member_id', c.assignee_id, 'payer_id', c.paid_by, 'value', public.chore_value(c));
     o_approvers := array[c.paid_by];
-    o_title := format('%s「%s」をやります（%s）', public.member_label(c.assignee_id), c.name, to_char((o_payload ->> 'date')::date, 'FMMM/FMDD'));
+    -- a day before today (asked afterwards): やりました
+    o_title := format('%s「%s」を%s（%s）', public.member_label(c.assignee_id), c.name,
+      case when (o_payload ->> 'date')::date < (now() at time zone 'Asia/Tokyo')::date then 'やりました' else 'やります' end,
+      to_char((o_payload ->> 'date')::date, 'FMMM/FMDD'));
     if (o_payload ->> 'skip')::boolean then -- 「いいえ」: kept so that no one asks again that day
       o_status := 'withdrawn';
       o_title := format('%s「%s」は今日はやりません（%s）', public.member_label(c.assignee_id), c.name, to_char((o_payload ->> 'date')::date, 'FMMM/FMDD'));

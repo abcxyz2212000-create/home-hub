@@ -1097,24 +1097,28 @@ try {
   await page.reload();
   await page.locator('.unread-notices').first().waitFor();
   assert.match(await page.locator('#view').innerText(), /あなたの返事待ち（1件）[\s\S]*2027年の予算・負担率が変わりました[\s\S]*確認：[^\n]*共通（管理者） 未/);
-  assert.equal(await page.locator('#bell .bell-count').innerText(), '1');
-  await page.locator('#bell').click();
-  await page.getByRole('heading', { name: '承認・確認', exact: true }).waitFor();
+  // what waits for me is counted on the 申請 tab of the main menu (the bell is for お知らせ only)
+  assert.equal(await page.locator('#nav a[data-page="workflow"] .nav-count').innerText(), '1');
+  assert.equal(await page.locator('#bell .bell-count').isVisible(), false);
+  await page.locator('#nav a[data-page="workflow"]').click();
+  await page.getByRole('heading', { name: '申請', exact: true }).waitFor();
   await page.getByText('253,000円 → 170,210円').waitFor();
   await page.getByRole('button', { name: '確認しました' }).click();
   await page.getByText('確認しました。').waitFor();
   assert.equal(mock.db.workflow_replies.find((r) => r.request_id === 'chg1' && r.member_id === 'm-admin').reply, 'acked');
   assert.equal(mock.db.workflow_requests.find((r) => r.id === 'chg1').status, 'open', 'はな has not confirmed yet');
-  await page.waitForFunction(() => document.querySelector('#bell .bell-count').hidden);
-  // a generic 相談・申請
+  await page.waitForFunction(() => document.querySelector('#nav a[data-page="workflow"] .nav-count').hidden);
+  // 新しい申請: the kinds by category, each with its own form (a 相談・申請 here)
   await page.getByRole('link', { name: '新しい申請' }).click();
-  await page.locator('#wf-type').selectOption('proposal');
+  assert.match(await page.locator('#view').innerText(), /家事[\s\S]*家事の実施[\s\S]*お金[\s\S]*個人間の支払い[\s\S]*一般[\s\S]*回覧[\s\S]*相談・申請[\s\S]*変更の回覧」は/);
+  await page.locator('.wf-kind', { hasText: '相談・申請' }).getByRole('link', { name: '申請する' }).click();
+  await page.getByRole('heading', { name: '相談・申請', exact: true }).waitFor();
   await page.getByRole('button', { name: '送る', exact: true }).click();
   await page.getByText('タイトルを入力してください。').waitFor();
   await page.locator('#wf-title').fill('洗濯機を買い替えたい');
   await page.locator('#wf-body').fill('10万円まで');
   await page.getByRole('button', { name: '送る', exact: true }).click();
-  await page.waitForFunction(() => location.hash === '#/workflow/applied');
+  await page.waitForFunction(() => location.hash.startsWith('#/workflow/r/'));
   const proposal = mock.db.workflow_requests.find((r) => r.title === '洗濯機を買い替えたい');
   assert.deepEqual([proposal.type_key, proposal.status, proposal.approvers.includes('m-admin')], ['proposal', 'open', false]);
 
@@ -1124,11 +1128,18 @@ try {
   const hp = await wfCtx.newPage();
   await login(hp, { email: MEMBER.email, password: mock.passwords.get(MEMBER.email) });
   await hp.getByText('今日「夕ご飯づくり」をやりますか？').waitFor();
-  assert.match(await hp.locator('#view').innerText(), /承認されたら1回 1,200円/);
-  await hp.getByRole('button', { name: 'はい（やります）' }).click();
-  await hp.getByText(/をやると伝えました/).waitFor();
+  assert.match(await hp.locator('#view').innerText(), /承認したら1回 1,200円/);
+  // はい opens the form of 家事の実施 with the chore and today
+  await hp.getByRole('link', { name: 'はい（申請する）' }).click();
+  await hp.getByRole('heading', { name: '家事の実施', exact: true }).waitFor();
+  assert.equal(await hp.locator('#chore-done-date').inputValue(), todayJST());
+  assert.equal(await hp.locator('#chore-done-date').getAttribute('min'), fromDayNumber(toDayNumber(todayJST()) - 30));
+  await hp.getByRole('button', { name: '送る', exact: true }).click();
+  await hp.waitForFunction(() => location.hash.startsWith('#/workflow/r/'));
   const ask = mock.db.workflow_requests.find((r) => r.type_key === 'chore_done');
-  assert.deepEqual([ask.status, ask.approvers, ask.payload.value], ['open', ['m-admin'], 1200]);
+  assert.deepEqual([ask.status, ask.approvers, ask.payload.value, ask.payload.date], ['open', ['m-admin'], 1200, todayJST()]);
+  await hp.goto(`${appUrl}#/`);
+  await hp.locator('.page-head').first().waitFor();
   assert.equal(await hp.getByText('今日「夕ご飯づくり」をやりますか？').count(), 0, 'asked once a day');
   await page.goto(`${appUrl}#/workflow/mine`);
   await page.reload();
@@ -1145,7 +1156,7 @@ try {
   assert.equal(await page.locator('#pay-amount').inputValue(), '1200', 'the unpaid is filled in');
   assert.ok(await page.locator('#pay-kind-chore').isChecked());
   await page.getByRole('button', { name: '送る', exact: true }).click();
-  await page.waitForFunction(() => location.hash === '#/workflow/applied');
+  await page.waitForFunction(() => location.hash.startsWith('#/workflow/r/'));
   await hp.goto(`${appUrl}#/workflow/mine`);
   await hp.reload();
   await hp.locator('.wf-item', { hasText: '1,200円を払いました' }).getByRole('button', { name: '承認' }).click();
@@ -1175,7 +1186,9 @@ try {
   await page.locator('#pay-memo').fill('旅行代の精算');
   await page.locator('#attach-request').setInputFiles({ name: 'transfer.png', mimeType: 'image/png', buffer: pngBytes(600, 1200) });
   await page.getByRole('button', { name: '送る', exact: true }).click();
-  await page.waitForFunction(() => location.hash === '#/flow/person');
+  await page.waitForFunction(() => location.hash.startsWith('#/workflow/r/'));
+  await page.goto(`${appUrl}#/flow/person`);
+  await page.locator('.payment-item').first().waitFor();
   const spot = mock.db.workflow_requests.find((r) => r.type_key === 'payment' && r.payload.memo === '旅行代の精算');
   assert.ok(spot && spot.payload.chore_id === null && spot.payload.amount === 5000);
   assert.equal(mock.db.workflow_attachments.filter((a) => a.request_id === spot.id).length, 1);
@@ -1200,6 +1213,33 @@ try {
   await page.goto(`${appUrl}#/chores/load`);
   await page.getByText('対価のある家事（分担に含めない）').waitFor();
   assert.doesNotMatch(await page.locator('#view').innerText(), /\d点/);
+  // 家事の実施 for a day before (from 申請 → 新しい申請), and 「いいえ」 from the daily question (not a 申請書)
+  const twoDaysAgo = fromDayNumber(toDayNumber(todayJST()) - 2);
+  await hp.goto(`${appUrl}#/workflow/new`);
+  await hp.locator('.wf-kind', { hasText: '家事の実施' }).getByRole('link', { name: '申請する' }).click();
+  await hp.locator('#chore-done-date').fill(twoDaysAgo);
+  await hp.locator('#chore-done-date').dispatchEvent('change');
+  await hp.getByRole('button', { name: '送る', exact: true }).click();
+  await hp.waitForFunction(() => location.hash.startsWith('#/workflow/r/'));
+  assert.ok(mock.db.workflow_requests.some((r) => r.type_key === 'chore_done' && r.payload.date === twoDaysAgo && r.status === 'open'));
+  await hp.goto(`${appUrl}#/workflow/new/chore_done/cook/${twoDaysAgo}`);
+  await hp.getByText('この日はもう申請しています').waitFor();
+  assert.ok(await hp.getByRole('button', { name: '送る', exact: true }).isDisabled(), 'one 申請書 a day');
+  const skipDay = mock.db.workflow_requests.find((r) => r.id === ask.id);
+  skipDay.status = 'withdrawn';
+  await hp.goto(`${appUrl}#/chore-ask/cook/${todayJST()}`);
+  await hp.reload();
+  await hp.getByRole('button', { name: 'いいえ（今日はやらない）', exact: true }).click();
+  await hp.getByText('今日はやらないと記録しました。').waitFor();
+  assert.ok(mock.db.workflow_requests.some((r) => r.type_key === 'chore_done' && r.payload.skip && r.payload.date === todayJST()));
+  // the list: 「いいえ」 is not a 申請書; 種類 narrows it
+  await hp.goto(`${appUrl}#/workflow/all/all`);
+  await hp.locator('#wf-type-filter').waitFor();
+  assert.equal(await hp.locator('.wf-item', { hasText: 'やりません' }).count(), 0);
+  assert.equal(await hp.locator('.wf-item', { hasText: '「夕ご飯づくり」をやりました' }).count(), 1, 'a day before: やりました');
+  await hp.locator('#wf-type-filter').selectOption('chore_done');
+  assert.ok(await hp.locator('.wf-item').count() > 0);
+  assert.equal(await hp.locator('.wf-item', { hasText: '払いました' }).count(), 0, 'only 家事の実施');
   await wfCtx.close();
 
   step('レポート: the month and the year from the money page, the same numbers, and a clean print');
@@ -1232,18 +1272,14 @@ try {
   await page.screenshot({ path: join(OUT, 'report-print.png'), fullPage: true });
   await page.emulateMedia({ media: 'screen' });
 
-  step('お知らせ ⇄ 承認・確認 switch, and the notification status checked against the server');
+  step('申請 in the main menu, and the notification status checked against the server');
   await page.goto(`${appUrl}#/notices`);
-  const sw = page.locator('.page-switch');
-  await sw.waitFor();
-  assert.equal(await sw.locator('a').count(), 2);
-  assert.match(await sw.innerText(), /お知らせ[\s\S]*承認・確認/);
-  await sw.getByRole('link', { name: /承認・確認/ }).click();
+  await page.getByRole('heading', { name: 'お知らせ', exact: true }).waitFor();
+  assert.equal(await page.locator('#nav a').count(), 6);
+  await page.locator('#nav a[data-page="workflow"]').click();
   await page.waitForFunction(() => location.hash === '#/workflow');
-  await page.locator('.page-switch a.active', { hasText: '承認・確認' }).waitFor();
+  await page.locator('#nav a[data-page="workflow"].active').waitFor();
   await page.getByRole('link', { name: '新しい申請' }).waitFor();
-  await page.locator('.page-switch').getByRole('link', { name: /お知らせ/ }).click();
-  await page.waitForFunction(() => location.hash === '#/notices');
   // a subscription left in the browser that the server no longer has (the key was made again) is not "✓"
   const pushCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, locale: 'ja-JP', serviceWorkers: 'block' });
   await pushCtx.addInitScript(() => {
@@ -1277,7 +1313,7 @@ try {
     ['money-budget-month', `#/flow/budget/${ymNow}`], ['money-budget-year', `#/flow/budget/${yearNow}`], ['budget-edit', `#/budget/${yearNow}`], ['money-ratio', `#/flow/ratio/${yearNow}`], ['ratio-edit', `#/ratio/${yearNow}`],
     ['advance-new', `#/shared-entry/new/advance:${hanako.id}:${ymNow}`], ['report-new', `#/deposit-report/new/${hanako.id}`],
     ['settings-account', '#/settings/account'], ['settings-users', '#/settings/users'], ['settings-data', '#/settings/data'], ['settings-other', '#/settings/other'], ['notices', '#/notices'], ['notice-new', '#/notices/new'],
-    ['workflow', '#/workflow/all'], ['workflow-new', '#/workflow/new'], ['chores-pay', '#/chores/pay'], ['payment-new', '#/payment/'], ['payment-other', '#/payment/other'], ['money-person', '#/flow/person'], ['report-month', `#/report/${ymNow}`], ['report-year', `#/report/${ymNow.slice(0, 4)}`], ['chore-ask', '#/chore-ask/cook/2026-11-07'],
+    ['workflow', '#/workflow/all'], ['workflow-new', '#/workflow/new'], ['chores-pay', '#/chores/pay'], ['wf-chore-done', '#/workflow/new/chore_done'], ['wf-proposal', '#/workflow/new/proposal'], ['payment-new', '#/workflow/new/payment'], ['payment-other', '#/workflow/new/payment/other'], ['money-person', '#/flow/person'], ['report-month', `#/report/${ymNow}`], ['report-year', `#/report/${ymNow.slice(0, 4)}`], ['chore-ask', '#/chore-ask/cook/2026-11-07'],
   ];
   for (const [name, route] of auditRoutes) {
     await page.goto(`${appUrl}${route}`);

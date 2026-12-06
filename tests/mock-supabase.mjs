@@ -203,11 +203,11 @@ export function createMock() {
           if (!c || !c.paid_by || !c.assignee_id) return { error: [400, '22023', 'not a chore done for its price'] };
           if (c.assignee_id !== me.id && me.role !== 'admin') return { error: [403, '42501', 'only the assignee asks'] };
           if (db.workflow_requests.some((r) => r.id !== self && r.type_key === 'chore_done' && r.payload.chore_id === c.id && r.payload.date === payload.date
-            && (['open', 'returned', 'done'].includes(r.status) || (r.status === 'withdrawn' && r.payload.skip)))) return { error: [409, '23505', 'already answered for this day'] };
+            && (['open', 'returned', 'done'].includes(r.status) || (payload.skip && r.status === 'withdrawn' && r.payload.skip)))) return { error: [409, '23505', 'already answered for this day'] };
           const value = Math.round(c.cycle === 'adhoc' ? Number(c.points_override || 0) : (Number(c.minutes || 0) / 60) * 1000 * Number(c.adjust || 1));
           payload = { chore_id: c.id, date: payload.date, skip: Boolean(payload.skip), member_id: c.assignee_id, payer_id: c.paid_by, value };
           approvers = [c.paid_by];
-          title = payload.skip ? `${nickOf(c.assignee_id)}「${c.name}」は今日はやりません（${md(payload.date)}）` : `${nickOf(c.assignee_id)}「${c.name}」をやります（${md(payload.date)}）`;
+          title = payload.skip ? `${nickOf(c.assignee_id)}「${c.name}」は今日はやりません（${md(payload.date)}）` : `${nickOf(c.assignee_id)}「${c.name}」を${payload.date < new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10) ? 'やりました' : 'やります'}（${md(payload.date)}）`;
           if (payload.skip) status = 'withdrawn';
         } else if (type === 'payment') {
           payload = { from: payload.from || me.id, to: payload.to, amount: Number(payload.amount), paid_on: payload.paid_on, chore_id: payload.chore_id || null, memo: payload.memo || '' };

@@ -752,14 +752,21 @@ do $$
 declare
   c uuid := (select id from public.chores where name = '夕ご飯づくり');
   rid uuid;
+  rid2 uuid;
 begin
   rid := public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-01'), null);
   begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-01'), null); raise exception 'asked twice for a day';
   exception when unique_violation then null; end;
   perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02', 'skip', true), null);
   if (select status from public.workflow_requests where payload ->> 'date' = '2031-02-02') <> 'withdrawn' then raise exception '「いいえ」 is not kept'; end if;
-  begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02'), null); raise exception 'asked again after いいえ';
+  begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02', 'skip', true), null); raise exception 'いいえ twice for a day';
   exception when unique_violation then null; end;
+  -- a 「いいえ」 does not stop a 申請書 for that day (done after all); with one, no more 「いいえ」
+  rid2 := public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02'), null);
+  if (select status from public.workflow_requests where id = rid2) <> 'open' then raise exception 'no 申請書 after いいえ'; end if;
+  begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-01', 'skip', true), null); raise exception 'いいえ after a 申請書';
+  exception when unique_violation then null; end;
+  perform public.wf_withdraw(rid2);
   perform pg_catalog.set_config('test.rid', rid::text, false);
 end $$;
 select pg_temp.login('member@example.com');
