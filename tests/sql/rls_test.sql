@@ -548,7 +548,7 @@ begin
   exception when insufficient_privilege then null; end;
   perform pg_catalog.set_config('test.chg', n.id::text, false);
 end $$;
-select pg_temp.login('member@example.com');
+select pg_temp.login('adv@example.com'); -- a member (はる is an administrator by now)
 do $$
 declare
   rid uuid := current_setting('test.chg')::uuid;
