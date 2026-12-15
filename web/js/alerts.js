@@ -50,12 +50,12 @@ export function householdAlert(ym, c) {
 
 // Requests waiting for the person's answer, or sent back to them to correct (every day until they act).
 export function confirmAlert(count) {
-  return { title: '承認・確認待ち', body: `あなたの返事・対応を待っているものが${count}件あります。メニューの「申請」で申請書を開いて対応してください。` };
+  return { title: '申請の返事待ち', body: `あなたの返事・対応を待っている申請が${count}件あります。「申請」の「やること」から開いてください。` };
 }
 
-// The daily question of a chore done for its price (one tap: はい / いいえ).
+// The daily question of a chore done for its price (opens やる / やらない).
 export function choreAskAlert(name) {
-  return { title: '今日の家事', body: `今日「${name}」をやりますか？押すと「家事の実施」の申請書を開きます（やらないときは「いいえ」）。` };
+  return { title: '今日の家事', body: `今日「${name}」をやりますか？押すと「やる」「やらない」を選べます。` };
 }
 
 // The monthly / yearly report is ready (period 'YYYY-MM' or 'YYYY'; partial: the imports were not done).

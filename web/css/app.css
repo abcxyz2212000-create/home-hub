@@ -110,7 +110,9 @@ h3 { font-size: 0.95rem; margin: 1.25rem 0 0.5rem; }
 .notice-title { font-weight: 700; display: flex; align-items: center; gap: 0.4rem; }
 .notice.unread .notice-title::before { content: ''; width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--critical); flex: none; }
 .notice-body { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0.25rem 0; }
-.notice-actions { display: flex; gap: 0.6rem; align-items: center; }
+.notice-actions { display: flex; flex-wrap: wrap; gap: 0.3rem 0.6rem; align-items: center; }
+.notice-actions > span { flex: 1 1 12rem; min-width: 0; }
+.notice-actions > a, .notice-actions > button { flex: none; white-space: nowrap; }
 .notice-tools { justify-content: flex-end; margin-bottom: 0.2rem; }
 .notice-tools:empty { display: none; }
 .ack-status { margin: 0.2rem 0; color: var(--muted); }
@@ -791,6 +793,30 @@ details.chore-group > summary { cursor: pointer; list-style: revert; }
 .wf-body-clip { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 .wf-returned { margin: 0.25rem 0; padding: 0.3rem 0.5rem; border-radius: 6px; background: var(--warning-soft); color: var(--warning-ink); overflow-wrap: anywhere; }
 /* 新しい申請: the kinds of 申請書 by category */
+/* 申請 lists: one row per request that opens its 申請書 (2026-12-16) */
+.wf-list { display: grid; }
+.wf-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0.1rem 0.6rem; align-items: baseline; padding: 0.55rem 0.4rem; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; }
+.wf-row:last-child { border-bottom: 0; }
+.wf-row:hover { background: var(--accent-soft); }
+.wf-row.turn { border-left: 3px solid var(--critical-ink); padding-left: 0.5rem; }
+.wf-row-title { font-weight: 600; overflow-wrap: anywhere; }
+.wf-row-state { font-size: 0.8rem; white-space: nowrap; color: var(--muted); }
+.wf-row.turn .wf-row-state, .wf-row-state.status-returned { color: var(--critical-ink); font-weight: 600; }
+.wf-row-state.status-done { color: var(--ink); }
+.wf-row-sub { grid-column: 1 / -1; font-size: 0.78rem; color: var(--muted); overflow-wrap: anywhere; }
+.wf-row-reason { grid-column: 1 / -1; font-size: 0.82rem; color: var(--warning-ink); overflow-wrap: anywhere; }
+.wf-state { margin: 0.6rem 0; padding: 0.5rem 0.7rem; border-radius: 8px; background: var(--notice-bg); }
+.wf-state p { margin: 0.25rem 0 0; overflow-wrap: anywhere; }
+.wf-state.turn, .wf-state.status-returned, .wf-state.status-rejected { background: var(--warning-soft); color: var(--warning-ink); }
+.wf-manage { margin-top: 0.6rem; }
+.wf-more > summary, .wf-attach > summary { cursor: pointer; font-weight: 600; }
+.wf-attach { margin: 0.4rem 0; }
+.wf-attach[open] > summary { margin-bottom: 0.4rem; }
+.wf-more[open] > summary { margin-bottom: 0.5rem; }
+/* 家事の確認: やる / やらない, kept apart (2026-12-16) */
+.choice-row { display: flex; flex-wrap: wrap; gap: 0.5rem 2.5rem; align-items: center; }
+.chore-answer { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; align-items: center; margin: 0.4rem 0; }
+.chore-answer p { margin: 0; font-weight: 600; }
 .wf-kind { display: grid; gap: 0.35rem; }
 .wf-kind + .wf-kind { border-top: 1px solid var(--line); margin-top: 0.9rem; padding-top: 0.9rem; }
 .wf-kind h3 { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }

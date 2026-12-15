@@ -535,15 +535,35 @@ begin
   update public.budget_years set updated_at = now() where year = 2031; -- nothing changed: no line
   select * into n from public.workflow_requests where type_key = 'change';
   if (select count(*) from public.workflow_requests) <> 1 then raise exception 'one change request per person and year expected'; end if;
+  -- asked of the others, people only: not who made it, not the administrator's account (2026-12-16)
   if n.title <> '2031年の予算・負担率が変わりました' or n.status <> 'open' or n.applicant is distinct from public.current_member_id()
-     or cardinality(n.approvers) <> (select count(*) from public.members where active and email is not null) then raise exception 'change request fields: %', row_to_json(n); end if;
+     or public.current_member_id() = any (n.approvers)
+     or exists (select 1 from public.members m where m.id = any (n.approvers) and m.role = 'admin')
+     or cardinality(n.approvers) <> (select count(*) from public.members where active and email is not null and role <> 'admin') then raise exception 'change request fields: %', row_to_json(n); end if;
   if n.body not like '%二人の負担額の合計 月170,210円%' or n.body not like '%賃金・千円）：はる 299.6%' or n.body not like '%費目「食費」の予算 月30,000円 → 35,000円%'
      or n.body not like '%二人の負担額の合計 月170,210円 → 180,000円%' or n.body not like '%費目ごとの負担率：電気代 はる 30%（2031年1月から）%' then
     raise exception 'change request body: %', n.body;
   end if;
-  begin perform public.wf_reply(n.id, 'approved', null); raise exception 'approved a 回覧';
+  begin perform public.wf_reply(n.id, 'acked', null); raise exception 'who made the change confirmed it';
+  exception when insufficient_privilege then null; end;
+  perform pg_catalog.set_config('test.chg', n.id::text, false);
+end $$;
+select pg_temp.login('member@example.com');
+do $$
+declare
+  rid uuid := current_setting('test.chg')::uuid;
+begin
+  begin perform public.wf_reply(rid, 'approved', null); raise exception 'approved a 回覧';
   exception when invalid_parameter_value then null; end;
-  if public.wf_reply(n.id, 'acked', 'みました') <> 'open' then raise exception 'one confirmation is not everyone'; end if;
+  if public.wf_reply(rid, 'acked', 'みました') <> 'open' then raise exception 'one confirmation is not everyone'; end if;
+end $$;
+select pg_temp.login('owner@example.com');
+do $$
+declare
+  haru uuid := (select id from public.members where name = '佐藤 春子');
+  n public.workflow_requests;
+begin
+  select * into n from public.workflow_requests where id = current_setting('test.chg')::uuid;
   insert into public.shared_entries (member_id, ym, kind, label, amount, memo) values (haru, '2031-01', 'adjust', '精算', -81600, '理由');
   if (select body from public.workflow_requests where key like 'change:entries:%') <> '追加：はる 2031年1月 調整「精算」 −81,600円（理由）' then
     raise exception 'entry change: %', (select body from public.workflow_requests where key like 'change:entries:%');
@@ -629,7 +649,9 @@ declare
   rid uuid := current_setting('test.rid2')::uuid;
 begin
   if (select count(*) from public.workflow_attachments where request_id = rid) <> 3 then raise exception 'others read the attachments'; end if;
-  perform public.wf_reply(rid, 'rejected', null);
+  begin perform public.wf_reply(rid, 'rejected', ' '); raise exception 'rejected without a reason';
+  exception when invalid_parameter_value then null; end;
+  perform public.wf_reply(rid, 'rejected', '今回は見送り');
 end $$;
 select pg_temp.login('adv@example.com');
 do $$
@@ -761,8 +783,11 @@ begin
   if (select status from public.workflow_requests where payload ->> 'date' = '2031-02-02') <> 'withdrawn' then raise exception '「いいえ」 is not kept'; end if;
   begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02', 'skip', true), null); raise exception 'いいえ twice for a day';
   exception when unique_violation then null; end;
-  -- a 「いいえ」 does not stop a 申請書 for that day (done after all); with one, no more 「いいえ」
-  rid2 := public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02'), null);
+  -- after a 「いいえ」 a 申請書 for that day only on purpose (「やっぱりやった」: after_skip); with one, no more 「いいえ」
+  begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02'), null); raise exception '申請書 crossed a いいえ';
+  exception when unique_violation then null; end;
+  rid2 := public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-02', 'after_skip', true), null);
+  if (select payload ? 'after_skip' from public.workflow_requests where id = rid2) then raise exception 'after_skip kept in the payload'; end if;
   if (select status from public.workflow_requests where id = rid2) <> 'open' then raise exception 'no 申請書 after いいえ'; end if;
   begin perform public.wf_submit('chore_done', null, null, jsonb_build_object('chore_id', c, 'date', '2031-02-01', 'skip', true), null); raise exception 'いいえ after a 申請書';
   exception when unique_violation then null; end;

@@ -281,7 +281,7 @@ async function main() {
   for (const r of openRequests.filter((x) => !x.pushed_at)) {
     const to = (r.approvers || []).filter((id) => id !== r.applicant);
     const from = nickOf(r.applicant);
-    const delivered = await sendTo(devicesOf(to), { title: r.type_key === 'change' ? '確認待ち' : '承認待ち', body: `${from ? `${from}より：` : ''}${r.title}`.slice(0, 200), url: requestUrl(r.id), tag: `wf:${r.id}` });
+    const delivered = await sendTo(devicesOf(to), { title: r.type_key === 'change' ? '確認のお願い' : '承認のお願い', body: `${from ? `${from}より：` : ''}${r.title}`.slice(0, 200), url: requestUrl(r.id), tag: `wf:${r.id}` });
     await db.update('workflow_requests', `id=eq.${r.id}`, { pushed_at: nowIso });
     console.log(`- request: delivered to ${delivered} device(s)`);
   }

@@ -60,7 +60,6 @@ const state = {
   personPayments: [],
   wfAttachments: [], // images of workflow requests (個人間の支払い)
   wfEvents: [], // the history of each 申請書 (oldest first)
-  wfQuery: '', // 申請: the words searched for
   wfTypeFilter: '', // 申請: the type shown ('' = all)
   noticeReads: [],
   depositReports: [], // 入金報告 (reference only)
@@ -530,10 +529,29 @@ async function render() {
   else if (page === 'member') renderMember(a);
   else if (page === 'notices') renderNotices(a);
   else if (page === 'workflow') renderWorkflow(a, b, c, d);
-  else if (page === 'chore-ask') renderChoreDoneForm(a, b, true); // the daily question (push)
+  else if (page === 'chore-ask') renderChoreAsk(a, b); // the daily question (push)
   else if (page === 'payment') location.hash = `#/workflow/new/payment${a ? `/${encodeURIComponent(a)}` : ''}`; // former links
   else if (page === 'report') renderReport(a);
   else location.hash = '#/';
+  readNoticesOfPage();
+}
+
+// Opening the page a お知らせ points to (from its notification or 「開く」) reads it (2026-12-16: they stayed
+// unread until お知らせ itself was opened).
+function readNoticesOfPage() {
+  const here = location.hash;
+  const list = state.notices.filter((n) => n.url && n.url === here && noticeDelivered(n) && noticeForMe(n) && !noticeRead(n));
+  if (list.length) setNoticeReads(list).catch((e) => console.error(`mark notices read failed: ${e && (e.detail || e.message)}`));
+}
+
+// The notifications left on this device are cleared when the app is shown: what waits is in the app (2026-12-16).
+function clearDeviceNotifications() {
+  if (!('serviceWorker' in navigator) || !db.isSignedIn()) return;
+  navigator.serviceWorker.getRegistration()
+    .then((reg) => (reg && reg.getNotifications ? reg.getNotifications() : []))
+    .then((list) => list.forEach((n) => n.close()))
+    .catch((e) => console.error(`clear notifications failed: ${e && e.message}`));
+  if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {});
 }
 
 // ---------------------------------------------------------------- お知らせ (2026-11-03)
@@ -801,8 +819,7 @@ const WF_STATUS = { open: '返事待ち', returned: '差し戻し', done: '完�
 const WF_REPLY = { approved: '承認', rejected: '却下', acked: '確認' };
 const WF_ACTION = { submitted: '申請', resubmitted: '再申請', acked: '確認', approved: '承認', rejected: '却下', returned: '差し戻し',
   withdrawn: '取り下げ', cancelled: '取り消し', commented: 'コメント', changed: '変更の追加' };
-const WF_TABS = { mine: '自分の番', applied: '自分の申請', all: 'すべて' };
-const WF_FILTERS = { active: '進行中', closed: '完了したもの', all: 'すべて' };
+const WF_TABS = { mine: 'やること', applied: '自分の申請', all: 'すべて' };
 const WF_ACTIVE = ['open', 'returned'];
 // 申請書の種類 (2026-12-07): what can be asked for from 申請 → 新しい申請, by category. 変更の回覧 is made by the app.
 const WF_CATALOG = [
@@ -827,6 +844,34 @@ const wfWaitsForMe = (r) => Boolean(me() && r.status === 'open' && (r.approvers 
 const wfReturnedToMe = (r) => Boolean(me() && r.status === 'returned' && r.applicant === me().id);
 // what waits for me: an answer, or correcting what was sent back to me
 const myTurn = () => state.wfRequests.filter((r) => wfWaitsForMe(r) || wfReturnedToMe(r));
+// my requests decided in the last 3 days (ホーム shows how they ended, 2026-12-16)
+const myRecentResults = () => state.wfRequests.filter((r) => me() && r.applicant === me().id && r.type_key !== 'change' && ['done', 'rejected'].includes(r.status)
+  && Date.now() - Date.parse(r.decided_at || r.updated_at || r.created_at) < 3 * 86400000).slice(0, 5);
+
+// Where a request stands, in words: whom it waits for, or how it ended.
+function wfStateText(r) {
+  const verb = wfType(r.type_key).reply === 'ack' ? '確認' : '承認';
+  if (r.status === 'open') {
+    const waiting = (r.approvers || []).filter((id) => !wfReplyOf(r, id));
+    return waiting.length ? `${waiting.map((id) => memberNick(id)).join('・')}の${verb}待ち` : `${verb}待ち`;
+  }
+  if (r.status === 'returned') return '差し戻されました';
+  if (r.status === 'done') return `${verb}されました`;
+  if (r.status === 'rejected') return '却下されました';
+  if (r.status === 'withdrawn') return r.payload && r.payload.skip ? 'やらない' : '取り下げました';
+  if (r.status === 'cancelled') return '取り消しました';
+  return WF_STATUS[r.status] || r.status;
+}
+
+// Why it was sent back or rejected: { member_id, comment, at } (the history, or the answer of older requests).
+function wfReason(r) {
+  const action = r.status === 'returned' ? 'returned' : r.status === 'rejected' ? 'rejected' : null;
+  if (!action) return null;
+  const e = wfLastEvent(r, action);
+  if (e) return { member_id: e.member_id, comment: e.comment || '', at: e.created_at };
+  const x = state.wfReplies.find((y) => y.request_id === r.id && y.reply === action);
+  return x ? { member_id: x.member_id, comment: x.comment || '', at: x.replied_at } : null;
+}
 
 async function wfCall(name, args, done) {
   try {
@@ -846,21 +891,17 @@ async function wfCall(name, args, done) {
   }
 }
 
-// 確認してほしいこと: what the one who answers looks at, by type (変更の回覧: by what changed)
-function wfGuide(r) {
+// What the one who answers does, in a line, by type (変更の回覧: by what changed).
+function wfHint(r) {
   const group = r.type_key === 'change' ? String(r.key || '').split(':')[1] : null;
-  if (group === 'reports') {
-    return '共用口座に振り込んだという報告です。金額・振込日・添付の振込画面に心当たりがあれば「確認しました」を押してください。報告は記録として残るだけで、計算には使いません（入金の実績はマネーフォワードの明細から記録します）。';
-  }
-  if (group === 'entries') return '個人の入金・立替などの記録が追加・変更・削除されました（もう反映されています）。内容と元の記録を確かめて「確認しました」を押してください。';
-  if (group === 'budget') return '予算・負担率・負担額が変わりました（もう反映されています）。内容と予算の画面を確かめて「確認しました」を押してください。';
-  if (r.type_key === 'change') return '記録が変わりました（もう反映されています）。内容を確かめて「確認しました」を押してください。';
+  if (group === 'reports') return '振り込んだという報告です（計算には使いません）。金額・日付に心当たりがあれば「確認しました」。';
+  if (r.type_key === 'change') return 'もう反映された変更です。内容を見たら「確認しました」。';
   return {
-    circular: '決めたこと・変えたことのお知らせです。内容を読んだら「確認しました」を押してください。アプリの中身は変わりません。',
-    proposal: '決める前の相談です。賛成なら「承認」、反対なら「却下」、直してほしいところがあれば理由を書いて「差し戻し」を押してください。全員が承認したら決定です（アプリの中身は変わりません）。',
-    chore_done: '担当がこの日にこの家事をやった（やる）という申請です。承認すると1回分として数え、その対価が払う人の未払いに入ります。日付などが違うときは理由を書いて「差し戻し」を押してください。',
-    payment: '受け取った人が、金額・払った日・添付の振込画面を確かめます。受け取っていれば「承認」を押すと支払いとして数えます。違うときは理由を書いて「差し戻し」を押してください。',
-  }[r.type_key] || '内容を確かめて返事をしてください。';
+    circular: '内容を読んだら「確認しました」。',
+    proposal: '賛成なら「承認」。直してほしいときは「差し戻し」、認めないときは「却下」（どちらも理由を書きます）。',
+    chore_done: 'やっていれば「承認」（1回分として数えます）。日付などが違うときは理由を書いて「差し戻し」。',
+    payment: '受け取っていれば「承認」（支払いとして数えます）。違うときは理由を書いて「差し戻し」。',
+  }[r.type_key] || '内容を見て返事をしてください。';
 }
 
 // What a request is about, in a line (家事の実施 and 支払い).
@@ -898,17 +939,23 @@ function wfActions(r, comment) {
   if (wfWaitsForMe(r) && t.reply === 'approve') {
     actions.push(act('承認', () => wfCall('wf_reply', { p_request: r.id, p_reply: 'approved', p_comment: text() || null }, '承認しました。'), 'small primary'));
     if (comment) {
+      const needReason = (what) => {
+        toast(`${what}の理由をコメントに書いてください。`, 'error');
+        comment.focus();
+        return false;
+      };
       actions.push(act('差し戻し', async () => {
-        if (!text()) {
-          toast('差し戻す理由をコメントに書いてください。', 'error');
-          comment.focus();
-          return false;
-        }
+        if (!text()) return needReason('差し戻し');
         await wfCall('wf_reply', { p_request: r.id, p_reply: 'returned', p_comment: text() }, '差し戻しました。申請した人に通知します。');
         return true;
       }));
+      actions.push(act('却下', async () => {
+        if (!text()) return needReason('却下');
+        if (!confirm('却下すると、この申請はここで終わります（直して出し直してほしいときは「差し戻し」）。却下しますか？')) return false;
+        await wfCall('wf_reply', { p_request: r.id, p_reply: 'rejected', p_comment: text() }, '却下しました。申請した人に通知します。');
+        return true;
+      }, 'small danger'));
     }
-    actions.push(act('却下', () => wfCall('wf_reply', { p_request: r.id, p_reply: 'rejected', p_comment: text() || null }, '却下しました。'), 'small danger'));
   }
   if (r.status === 'returned' && wfCanManage(r)) actions.push(h('a', { class: 'button small primary', href: `#/workflow/edit/${r.id}` }, '直して再申請'));
   if (WF_ACTIVE.includes(r.status) && wfCanManage(r) && r.type_key !== 'change') {
@@ -928,32 +975,20 @@ function wfActions(r, comment) {
   return actions;
 }
 
-// One request in a list (申請, ホーム): the gist, quick answers, and the way to its 申請書.
+// One request in a list (申請, ホーム): a row that opens its 申請書 — what it is and where it stands (2026-12-16:
+// the comment boxes and buttons of every request made the lists hard to read; answers are given on the 申請書).
 function wfItem(r) {
   const t = wfType(r.type_key);
-  const mine = wfWaitsForMe(r);
-  const comment = mine && t.reply === 'approve'
-    ? h('input', { type: 'text', maxlength: 1000, placeholder: 'コメント（差し戻し・却下のときは理由）', 'aria-label': 'コメント', class: 'wf-comment' }) : null;
-  const actions = wfActions(r, comment);
-  const files = attachmentsOf('request', r.id);
-  const returned = r.status === 'returned' ? wfLastEvent(r, 'returned') : null;
-  const detail = wfDetail(r);
-  return h('div', { class: `notice wf-item${mine || wfReturnedToMe(r) ? ' unread needs-ack' : ''}` },
-    h('div', { class: 'notice-title' }, h('span', { class: 'tag tag-type' }, t.name), h('a', { class: 'wf-title', href: wfUrl(r) }, r.title),
-      h('span', { class: `tag tag-status status-${r.status}` }, WF_STATUS[r.status] || r.status)),
-    r.body ? h('p', { class: 'notice-body wf-body-clip' }, r.body) : null,
-    detail ? h('p', { class: 'small' }, detail) : null,
-    returned ? h('p', { class: 'wf-returned small' }, `差し戻しの理由（${memberNick(returned.member_id)}）：${returned.comment || ''}`) : null,
-    files.length ? attachmentThumbs(files) : null,
-    h('p', { class: 'ack-status small' }, `${t.reply === 'ack' ? '確認' : '承認'}：`, wfRouteStatus(r).flatMap((x, i) => (i ? ['・', x] : [x]))),
-    h('div', { class: 'notice-actions muted small' },
-      h('span', {}, [wfNo(r), r.applicant ? memberNick(r.applicant) : 'アプリ', formatTime(r.created_at)].filter(Boolean).join('・')),
-      h('a', { href: wfUrl(r) }, '申請書を開く')),
-    comment,
-    actions.length ? h('div', { class: 'button-row wf-actions' }, actions) : null);
+  const turn = wfWaitsForMe(r) ? 'あなたの返事待ち' : wfReturnedToMe(r) ? '直して再申請' : null;
+  const reason = wfReason(r);
+  return h('a', { class: `wf-row${turn ? ' turn' : ''}`, href: wfUrl(r) },
+    h('span', { class: 'wf-row-title' }, r.title),
+    h('span', { class: `wf-row-state status-${r.status}` }, turn || wfStateText(r)),
+    h('span', { class: 'wf-row-sub' }, [t.name, wfNo(r), r.applicant ? memberNick(r.applicant) : 'アプリ', formatTime(r.created_at)].filter(Boolean).join('・')),
+    reason && reason.comment ? h('span', { class: 'wf-row-reason' }, `理由：${reason.comment}`) : null);
 }
 
-// #/workflow/<tab>/<filter>: the inbox (自分の番 / 自分の申請 / すべて), filtered by state and words.
+// #/workflow/<tab>: やること (my answer or correction), 自分の申請 (with their results) and すべて, newest first.
 function renderWorkflow(sub, param, extra, extra2) {
   if (sub === 'new') {
     renderWorkflowNew(param, extra, extra2);
@@ -968,51 +1003,36 @@ function renderWorkflow(sub, param, extra, extra2) {
     return;
   }
   const tab = WF_TABS[sub] ? sub : (myTurn().length ? 'mine' : 'applied');
-  const filter = tab === 'mine' ? 'all' : WF_FILTERS[param] ? param : 'active';
   const meId = me().id;
   const base = (tab === 'mine' ? myTurn()
     : tab === 'applied' ? state.wfRequests.filter((r) => r.applicant === meId)
       : state.wfRequests).filter(wfListed);
-  const byState = base.filter((r) => filter === 'all' || (filter === 'active') === WF_ACTIVE.includes(r.status));
   const typeKeys = [...new Set(base.map((r) => r.type_key))];
   if (state.wfTypeFilter && !typeKeys.includes(state.wfTypeFilter)) state.wfTypeFilter = '';
-  const typeSelect = h('select', { id: 'wf-type-filter', 'aria-label': '種類で絞り込む' },
+  const typeSelect = tab === 'mine' || typeKeys.length < 2 ? null : h('select', { id: 'wf-type-filter', 'aria-label': '種類で絞り込む' },
     h('option', { value: '' }, 'すべての種類'),
     [...state.wfTypes].sort((x, y) => x.sort - y.sort).filter((t) => typeKeys.includes(t.key))
       .map((t) => h('option', { value: t.key, selected: t.key === state.wfTypeFilter }, t.name)));
   const tabs = Object.entries(WF_TABS).map(([key, label]) => ({ key, label: key === 'mine' && myTurn().length ? `${label}（${myTurn().length}）` : label, href: `#/workflow/${key}` }));
   const listBox = h('div', { class: 'wf-list' });
-  const search = h('input', { type: 'search', id: 'wf-search', placeholder: '番号・件名・内容・人で探す', 'aria-label': '申請書を探す', value: state.wfQuery || '' });
   const draw = () => {
-    const words = (state.wfQuery || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
-    const list = byState.filter((r) => !state.wfTypeFilter || r.type_key === state.wfTypeFilter).filter((r) => {
-      const text = [wfNo(r), r.title, r.body, wfType(r.type_key).name, r.applicant ? memberNick(r.applicant) : 'アプリ', WF_STATUS[r.status]].join(' ').toLowerCase();
-      return words.every((w) => text.includes(w));
-    });
-    const empty = words.length ? '探している申請書は見つかりませんでした。'
-      : tab === 'mine' ? '返事や対応を待っているものはありません。' : filter === 'active' ? '進行中のものはありません。' : 'まだありません。';
+    const list = base.filter((r) => !typeSelect || !state.wfTypeFilter || r.type_key === state.wfTypeFilter);
+    const empty = tab === 'mine' ? 'あなたの返事や直しを待っている申請はありません。' : tab === 'applied' ? 'まだ申請していません（「新しい申請」から送れます）。' : 'まだありません。';
     listBox.replaceChildren(...(list.length ? list.slice(0, 200).map(wfItem) : [h('p', { class: 'muted' }, empty)]),
-      ...(list.length > 200 ? [h('p', { class: 'muted small' }, `新しい順に200件まで表示しています（全${list.length}件）。探す欄で絞り込めます。`)] : []));
+      ...(list.length > 200 ? [h('p', { class: 'muted small' }, `新しい順に200件まで表示しています（全${list.length}件）。`)] : []));
   };
-  search.addEventListener('input', () => {
-    state.wfQuery = search.value;
-    draw();
-  });
-  typeSelect.addEventListener('change', () => {
-    state.wfTypeFilter = typeSelect.value;
-    draw();
-  });
+  if (typeSelect) {
+    typeSelect.addEventListener('change', () => {
+      state.wfTypeFilter = typeSelect.value;
+      draw();
+    });
+  }
   draw();
   setView('申請', pageHead({ title: '申請', icon: 'workflow', tabs, tab,
     action: h('a', { class: 'button primary', href: '#/workflow/new' }, '新しい申請'),
-    help: ['申請', '家事の実施、個人間の支払い、回覧（確認だけ）、相談・申請（承認・却下）、変更の回覧の申請書が並びます。件名か「申請書を開く」で、内容・添付・元の記録・履歴を見られます。新しく申請するときは「新しい申請」で種類を選びます。',
-      '「自分の番」は、あなたの返事を待っているものと、差し戻されて直しを待っているものです。対応するまで、毎日端末にお知らせします。',
-      '回覧と変更の回覧は、もう反映されたものを確認するだけです。相談・申請と家事の実施・支払いは、全員が承認したら決まります（却下が1人でもあれば却下、差し戻しは申請した人が直して再申請します）。'] }),
-    h('section', { class: 'card' },
-      h('div', { class: 'wf-tools' },
-        tab === 'mine' ? null : segmented(Object.entries(WF_FILTERS).map(([key, label]) => ({ label, href: `#/workflow/${tab}/${key}`, active: key === filter })), '状態で絞り込む'),
-        typeSelect, search),
-      listBox));
+    help: ['申請', '「やること」は、あなたの返事を待っている申請と、差し戻されて直しを待っている申請です。',
+      '「自分の申請」では、出した申請がどうなったか（承認・却下・差し戻しとその理由）が見られます。行を押すと申請書が開きます。'] }),
+    h('section', { class: 'card' }, typeSelect ? h('div', { class: 'wf-tools' }, typeSelect) : null, listBox));
 }
 
 // The records a 変更の回覧 is about (payload.refs), each with its attachments and a link to it.
@@ -1055,8 +1075,8 @@ function wfContent(r) {
   if (r.type_key === 'chore_done') {
     const chore = state.chores.find((c) => c.id === p.chore_id);
     return h('dl', { class: 'wf-meta' }, row('家事', chore ? h('a', { href: `#/chore/${chore.id}` }, chore.name) : '（削除された家事）'),
-      row('やった日', p.date ? dateText(p.date) : null), row('担当', p.member_id ? personChip(p.member_id) : null), row('払う人', p.payer_id ? personChip(p.payer_id) : null),
-      row('1回の価値', p.value !== undefined ? yen(p.value) : null), row('メモ', r.body || null));
+      row('やった日', p.date ? dateText(p.date) : null),
+      row('1回の価値', p.value !== undefined ? `${yen(p.value)}（${memberNick(p.payer_id)}が払う）` : null), row('メモ', r.body || null));
   }
   const refs = r.type_key === 'change' ? wfRefItems(r) : [];
   return [
@@ -1073,7 +1093,7 @@ function wfHistory(r) {
     ...state.wfReplies.filter((x) => x.request_id === r.id).map((x) => ({ member_id: x.member_id, action: x.reply, comment: x.comment, created_at: x.replied_at }))];
 }
 
-// #/workflow/r/<id>: the 申請書.
+// #/workflow/r/<id>: the 申請書 — where it stands (and why) first, its content, my answer; the history folded.
 function renderWorkflowRequest(id) {
   const r = state.wfRequests.find((x) => x.id === id);
   const head = (title) => pageHead({ title, icon: 'workflow', back: { href: '#/workflow', text: '申請へ' } });
@@ -1083,13 +1103,16 @@ function renderWorkflowRequest(id) {
   }
   const t = wfType(r.type_key);
   const mine = wfWaitsForMe(r);
-  const comment = mine ? h('textarea', { id: 'wf-reply-comment', maxlength: 1000, rows: 3 }) : null;
+  const comment = mine ? h('textarea', { id: 'wf-reply-comment', maxlength: 1000, rows: 2,
+    placeholder: t.reply === 'approve' ? '差し戻し・却下のときは理由' : '任意' }) : null;
   const actions = wfActions(r, comment);
   const files = attachmentsOf('request', r.id);
-  let attachNode = files.length ? attachmentThumbs(files) : h('p', { class: 'muted small' }, '添付の画像はありません。');
-  if (WF_ACTIVE.includes(r.status) && wfCanManage(r) && r.type_key !== 'change') {
+  const manage = WF_ACTIVE.includes(r.status) && wfCanManage(r) && r.type_key !== 'change';
+  let attachNode = files.length ? attachmentThumbs(files) : null;
+  if (manage) {
     const box = attachmentBox('request', r.id, r.type_key === 'payment' ? '添付（振込の画面など）' : '添付');
-    attachNode = h('div', { class: 'wf-attach' }, box.el,
+    // adding images is folded (most requests have none)
+    attachNode = [attachNode, h('details', { class: 'wf-attach' }, h('summary', {}, files.length ? '画像を追加・削除' : '画像を添付'), box.el,
       h('button', { type: 'button', class: 'small', onclick: (ev) => busy(ev.currentTarget, async () => {
         const list = box.files();
         if (!list.length) {
@@ -1099,41 +1122,48 @@ function renderWorkflowRequest(id) {
         const saved = await uploadAttachments('request', r.id, list, box.status);
         toast(saved === list.length ? '画像を保存しました。' : '保存できなかった画像があります。', saved === list.length ? 'info' : 'error');
         render();
-      }) }, '画像を保存'));
+      }) }, '画像を保存'))];
   }
   const canComment = Boolean(me() && (r.applicant === me().id || (r.approvers || []).includes(me().id) || isAdmin()));
-  const note = canComment ? h('textarea', { id: 'wf-note', maxlength: 1000, rows: 3 }) : null;
-  const history = wfHistory(r).map((e) => h('li', { class: `wf-event wf-event-${e.action}` },
+  const note = canComment ? h('textarea', { id: 'wf-note', maxlength: 1000, rows: 2 }) : null;
+  const events = wfHistory(r);
+  const history = events.map((e) => h('li', { class: `wf-event wf-event-${e.action}` },
     h('div', { class: 'wf-event-head' },
       h('span', { class: 'wf-event-action' }, WF_ACTION[e.action] || e.action),
       h('span', {}, e.member_id ? memberNick(e.member_id) : 'アプリ'),
       h('span', { class: 'muted small' }, formatTime(e.created_at))),
     e.comment ? h('p', { class: 'notice-body' }, e.comment) : null));
-  const returned = r.status === 'returned' ? wfLastEvent(r, 'returned') : null;
-  const meta = (label, value) => [h('dt', {}, label), h('dd', {}, value)];
+  const reason = wfReason(r);
+  const headline = mine ? `あなたの${t.reply === 'ack' ? '確認' : '返事'}を待っています`
+    : wfReturnedToMe(r) ? '差し戻されました。直して再申請してください' : wfStateText(r);
+  const many = (r.approvers || []).length > 1;
+  const stateBox = h('div', { class: `wf-state status-${r.status}${mine || wfReturnedToMe(r) ? ' turn' : ''}` },
+    h('strong', {}, headline),
+    reason ? h('p', {}, `${memberNick(reason.member_id)}より：${reason.comment || '（理由は書かれていません）'}`) : null,
+    many && r.status === 'open' ? h('p', { class: 'small ack-status' }, wfRouteStatus(r).flatMap((x, i) => (i ? ['・', x] : [x]))) : null,
+    r.decided_at && !WF_ACTIVE.includes(r.status) ? h('p', { class: 'small muted' }, formatTime(r.decided_at)) : null);
+  // my answer in its own card; what the applicant (or an administrator) does stays on the 申請書
+  const ANSWERS = ['確認しました', '承認', '差し戻し', '却下'];
+  const answers = actions.filter((b) => ANSWERS.includes(b.textContent));
+  const others = actions.filter((b) => !ANSWERS.includes(b.textContent));
   setView(`申請書 ${wfNo(r)}`.trim(), head('申請書'),
     h('section', { class: 'card wf-doc' },
       h('div', { class: 'notice-title' }, h('span', { class: 'tag tag-type' }, t.name),
         h('span', { class: `tag tag-status status-${r.status}` }, WF_STATUS[r.status] || r.status)),
       h('h2', { class: 'wf-doc-title' }, r.title),
-      h('dl', { class: 'wf-meta' },
-        meta('申請番号', wfNo(r) || '—'),
-        meta('申請した人', r.applicant ? personChip(r.applicant) : 'アプリ（自動）'),
-        meta('申請日時', formatTime(r.created_at)),
-        r.updated_at && r.updated_at !== r.created_at ? meta('最終更新', formatTime(r.updated_at)) : null,
-        r.decided_at && !WF_ACTIVE.includes(r.status) ? meta('決まった日時', formatTime(r.decided_at)) : null)),
-    returned ? h('section', { class: 'card wf-guide' }, h('h2', {}, '差し戻しの理由'), h('p', { class: 'notice-body' }, returned.comment || ''),
-      h('p', { class: 'muted small' }, `${memberNick(returned.member_id)}・${formatTime(returned.created_at)}`)) : null,
-    h('section', { class: 'card wf-guide' }, h('h2', {}, '確認してほしいこと'), h('p', {}, wfGuide(r))),
-    h('section', { class: 'card' }, h('h2', {}, '内容'), wfContent(r),
-      r.url && /^#\//.test(r.url) && r.url !== '#/workflow' ? h('p', {}, h('a', { class: 'more', href: r.url }, '関連する画面を開く', icon('chevron', 'ic ic-sm'))) : null),
-    h('section', { class: 'card' }, h('h2', {}, '添付'), attachNode),
-    h('section', { class: 'card' }, h('h2', {}, t.reply === 'ack' ? '確認の状況' : '承認の状況'),
-      (r.approvers || []).length ? h('ul', { class: 'wf-route' }, wfRouteStatus(r).map((x) => h('li', {}, x))) : h('p', { class: 'muted' }, '回す相手はいません。')),
-    comment || actions.length ? h('section', { class: 'card wf-answer' }, h('h2', {}, mine ? 'あなたの返事' : '操作'),
-      comment ? h('div', { class: 'field' }, h('label', { for: 'wf-reply-comment' }, t.reply === 'approve' ? 'コメント（差し戻し・却下のときは理由を書いてください）' : 'コメント（任意）'), comment) : null,
-      actions.length ? h('div', { class: 'button-row' }, actions) : null) : null,
-    h('section', { class: 'card' }, h('h2', {}, '履歴'), h('ol', { class: 'wf-history' }, history),
+      h('p', { class: 'muted small' }, [wfNo(r), r.applicant ? memberNick(r.applicant) : 'アプリ（自動）', formatTime(r.created_at)].filter(Boolean).join('・')),
+      stateBox,
+      wfContent(r),
+      attachNode,
+      r.url && /^#\//.test(r.url) && r.url !== '#/workflow' ? h('p', {}, h('a', { class: 'more', href: r.url }, '関連する画面を開く', icon('chevron', 'ic ic-sm'))) : null,
+      others.length ? h('div', { class: 'button-row wf-manage' }, others) : null),
+    mine ? h('section', { class: 'card wf-answer' }, h('h2', {}, 'あなたの返事'),
+      h('p', { class: 'small' }, wfHint(r)),
+      h('div', { class: 'field' }, h('label', { for: 'wf-reply-comment' }, 'コメント'), comment),
+      h('div', { class: 'button-row' }, answers)) : null,
+    h('details', { class: 'card wf-more' },
+      h('summary', {}, `履歴・コメント（${events.length}件）`),
+      h('ol', { class: 'wf-history' }, history),
       note ? [h('div', { class: 'field' }, h('label', { for: 'wf-note' }, 'コメントを書く'), note),
         h('div', { class: 'button-row' }, h('button', { type: 'button', onclick: (ev) => busy(ev.currentTarget, async () => {
           if (!note.value.trim()) {
@@ -1219,7 +1249,7 @@ function renderWorkflowResubmit(id) {
 
 // #/workflow/new: the kinds of 申請書 by category; #/workflow/new/<type>[/<param>[/<extra>]]: its form.
 function renderWorkflowNew(typeKey, param, extra) { // e.g. chore_done/<chore>/<date>, payment/<who or due:…>
-  if (typeKey === 'chore_done') renderChoreDoneForm(param, extra, false);
+  if (typeKey === 'chore_done') renderChoreDoneForm(param, extra);
   else if (typeKey === 'payment') renderPaymentForm(param);
   else if (typeKey === 'circular' || typeKey === 'proposal') renderWorkflowForm(typeKey);
   else renderWorkflowCatalog();
@@ -1246,7 +1276,9 @@ function renderWorkflowCatalog() {
 function renderWorkflowForm(typeKey) {
   const t = wfType(typeKey);
   const people = state.members.filter((m) => m.active && m.email && m.id !== me().id).sort(meFirst);
-  const boxes = people.map((m) => ({ m, input: h('input', { type: 'checkbox', value: m.id, checked: true, id: `wf-to-${m.id}` }) }));
+  // the administrator's account is asked only when chosen (nobody answers from it, 2026-12-16)
+  const onlyAdmins = people.every((m) => m.role === 'admin');
+  const boxes = people.map((m) => ({ m, input: h('input', { type: 'checkbox', value: m.id, checked: onlyAdmins || m.role !== 'admin', id: `wf-to-${m.id}` }) }));
   const title = h('input', { type: 'text', id: 'wf-title', maxlength: 100, required: true });
   const body = h('textarea', { id: 'wf-body', maxlength: 2000, rows: 5 });
   const attach = attachmentBox('request', null, '添付（任意）');
@@ -1278,13 +1310,16 @@ function renderWorkflowForm(typeKey) {
     h('div', { class: 'actions sticky-actions' }, send));
 }
 
-// ホーム: what waits for my answer (up to 10).
+// ホーム: what waits for my answer (up to 5) and how my requests of the last 3 days ended.
 function myTurnCard() {
   const list = myTurn();
-  if (list.length === 0) return null;
-  return h('section', { class: 'card unread-notices' },
-    sectionHead('check', `あなたの返事・対応待ち（${list.length}件）`, { href: '#/workflow/mine', text: '申請へ' }),
-    list.slice(0, 10).map(wfItem));
+  const results = myRecentResults();
+  if (list.length === 0 && results.length === 0) return null;
+  return h('section', { class: `card${list.length ? ' unread-notices' : ''}` },
+    list.length ? [sectionHead('check', `申請：あなたの番（${list.length}件）`, { href: '#/workflow/mine', text: '申請へ' }),
+      h('div', { class: 'wf-list' }, list.slice(0, 5).map(wfItem))] : null,
+    results.length ? [list.length ? h('h3', { class: 'wf-sub' }, '最近決まった自分の申請') : sectionHead('check', '申請の結果', { href: '#/workflow/applied', text: '申請へ' }),
+      h('div', { class: 'wf-list' }, results.map(wfItem))] : null);
 }
 
 // ---------------------------------------------------------------- 家事の対価 (2026-11-07)
@@ -1295,8 +1330,11 @@ function myTurnCard() {
 
 const isPaidChore = (c) => Boolean(c && c.paid_by && c.assignee_type === 'member' && c.assignee_id && c.status !== 'closed');
 const hourJST = () => Number(new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Tokyo', hour: 'numeric', hourCycle: 'h23' }).format(new Date()));
-const choreAnswer = (c, date) => state.wfRequests.find((r) => r.type_key === 'chore_done' && r.payload && r.payload.chore_id === c.id && r.payload.date === date
-  && (r.status === 'open' || r.status === 'returned' || r.status === 'done' || (r.status === 'withdrawn' && r.payload.skip)));
+// a 「いいえ」 (やらない) of the day
+const choreSkipped = (c, date) => state.wfRequests.find((r) => r.type_key === 'chore_done' && r.payload && r.payload.chore_id === c.id && r.payload.date === date
+  && r.status === 'withdrawn' && r.payload.skip);
+// the answer of the day: its 申請書 (also one sent after a 「いいえ」), else the 「いいえ」
+const choreAnswer = (c, date) => choreApplied(c, date) || choreSkipped(c, date);
 // a 申請書 of the day (not a 「いいえ」): one per chore and day
 const choreApplied = (c, date) => state.wfRequests.find((r) => r.type_key === 'chore_done' && r.payload && r.payload.chore_id === c.id && r.payload.date === date
   && !r.payload.skip && ['open', 'returned', 'done'].includes(r.status));
@@ -1312,38 +1350,65 @@ function pendingChoreAsks() {
     && c.prompt_hour <= hourJST() && !choreAnswer(c, today));
 }
 
-// 「今日はやらない」: kept so that the daily question is not asked again today (not shown as a 申請書)
-function choreSkipButton(c, after, label = 'いいえ') {
+// 「やらない」: kept so that the daily question is not asked again that day (not shown as a 申請書). Asked to
+// confirm (2026-12-16: a 「いいえ」 by mistake could not be seen or undone; now it is shown and 「やっぱりやった」 sends one).
+function choreSkipButton(c, date) {
   return h('button', { type: 'button', onclick: (ev) => busy(ev.currentTarget, async () => {
-    await wfCall('wf_submit', { p_type: 'chore_done', p_title: null, p_body: null, p_payload: { chore_id: c.id, date: todayJST(), skip: true }, p_approvers: null },
-      '今日はやらないと記録しました。');
-    if (after) location.hash = after;
-    else render();
-  }) }, label);
+    if (!confirm(`${dateText(date)}の「${c.name}」は、やらないと記録します。よろしいですか？`)) return;
+    try {
+      await wfCall('wf_submit', { p_type: 'chore_done', p_title: null, p_body: null, p_payload: { chore_id: c.id, date, skip: true }, p_approvers: null },
+        'やらないと記録しました。');
+    } catch {
+      // told by wfCall; the screen shows the answer that is there
+    }
+    render();
+  }) }, 'やらない');
 }
 
-function choreAskButtons(c) {
-  return h('div', { class: 'button-row equal' },
-    h('a', { class: 'button primary', href: choreFormUrl(c, todayJST()) }, 'はい（申請する）'),
-    choreSkipButton(c));
+function choreAskBox(c, date) {
+  const applied = choreApplied(c, date);
+  if (applied) {
+    return h('p', { class: 'chore-answer' }, `${dateText(date)}：やる（`, h('a', { href: wfUrl(applied) }, `${wfNo(applied)} ${wfStateText(applied)}`), '）');
+  }
+  if (choreSkipped(c, date)) {
+    return h('div', { class: 'chore-answer' }, h('p', {}, `${dateText(date)}：やらない`),
+      h('a', { class: 'button', href: choreFormUrl(c, date) }, 'やっぱりやった'));
+  }
+  return h('div', { class: 'choice-row' },
+    h('a', { class: 'button primary', href: choreFormUrl(c, date) }, 'やる（申請へ）'),
+    choreSkipButton(c, date));
 }
 
 function choreAskCards() {
   return pendingChoreAsks().map((c) => h('section', { class: 'card notice' },
     h('p', { class: 'with-icon alert-title' }, icon('chore'), `今日「${c.name}」をやりますか？`),
-    h('p', { class: 'muted small' }, `はいを押すと「家事の実施」の申請書を開きます。${memberNick(c.paid_by)}が承認したら1回 ${yen(choreValue(c))}です。`),
-    choreAskButtons(c)));
+    h('p', { class: 'muted small' }, `やるときは申請書を送ります（${memberNick(c.paid_by)}が承認したら1回 ${yen(choreValue(c))}）。`),
+    choreAskBox(c, todayJST())));
+}
+
+// #/chore-ask/<chore>/<date>: the daily question (push) — やる / やらない, or the answer already given.
+function renderChoreAsk(id, date) {
+  const c = state.chores.find((x) => x.id === id);
+  const today = todayJST();
+  const day = /^\d{4}-\d{2}-\d{2}$/.test(date || '') && date <= today ? date : today;
+  const head = pageHead({ title: '家事の確認', icon: 'chores', back: { href: '#/', text: 'ホームへ' } });
+  if (!isPaidChore(c)) {
+    setView('家事の確認', head, h('section', { class: 'card' }, h('p', {}, 'この家事は、対価のある家事ではありません。')));
+    return;
+  }
+  setView('家事の確認', head, h('section', { class: 'card' },
+    h('h2', {}, day === today ? `今日「${c.name}」をやりますか？` : `${dateText(day)}「${c.name}」をやりましたか？`),
+    c.assignee_id !== me().id && !isAdmin() ? h('p', { class: 'muted' }, `${memberNick(c.assignee_id)}が答えます。`)
+      : [h('p', { class: 'muted small' }, `やるときは申請書を送ります（${memberNick(c.paid_by)}が承認したら1回 ${yen(choreValue(c))}）。`), choreAskBox(c, day)]));
 }
 
 // 家事の実施 (#/workflow/new/chore_done/<chore>/<date>): the chore and the day (today or up to CHORE_BACK_DAYS
-// before), an optional photo; the one who pays approves it. ask: opened from the daily question (push), which
-// also offers 「いいえ（今日はやらない）」.
-function renderChoreDoneForm(choreId, date, ask) {
+// before), an optional photo; the one who pays approves it. 「やらない」 is answered on the question, not here.
+function renderChoreDoneForm(choreId, date) {
   const today = todayJST();
   const minDay = new Date(Date.parse(`${today}T00:00:00Z`) - CHORE_BACK_DAYS * 86400000).toISOString().slice(0, 10);
   const chores = myPaidChores();
-  const back = ask ? { href: '#/', text: 'ホームへ' } : { href: '#/workflow/new', text: '申請書の種類へ' };
-  const head = pageHead({ title: '家事の実施', icon: 'workflow', back });
+  const head = pageHead({ title: '家事の実施', icon: 'workflow', back: { href: '#/workflow/new', text: '申請書の種類へ' } });
   if (chores.length === 0) {
     const c = state.chores.find((x) => x.id === choreId);
     setView('家事の実施', head, h('section', { class: 'card' }, h('p', {}, c && isPaidChore(c)
@@ -1367,23 +1432,28 @@ function renderChoreDoneForm(choreId, date, ask) {
     else if (!/^\d{4}-\d{2}-\d{2}$/.test(day.value) || day.value < minDay || day.value > today) error.textContent = `やった日は今日から${CHORE_BACK_DAYS}日前までで選んでください。`;
     else if (choreApplied(c, day.value)) error.textContent = 'この日はもう申請しています。';
     if (error.textContent) return;
-    const id = await wfCall('wf_submit', { p_type: 'chore_done', p_title: null, p_body: null, p_payload: { chore_id: c.id, date: day.value, skip: false }, p_approvers: null });
+    let id;
+    try {
+      id = await wfCall('wf_submit', { p_type: 'chore_done', p_title: null, p_body: null,
+        p_payload: { chore_id: c.id, date: day.value, skip: false, ...(choreSkipped(c, day.value) ? { after_skip: true } : {}) }, p_approvers: null });
+    } catch {
+      sync(); // told by wfCall; shows the answer that is there
+      return;
+    }
     if (!id) return;
     const files = attach.files();
     const saved = files.length ? await uploadAttachments('request', id, files, attach.status) : 0;
     toast(`${memberNick(c.paid_by)}に承認を頼みました。${files.length && saved < files.length ? '保存できなかった画像があります。' : ''}`, files.length && saved < files.length ? 'error' : 'info');
     location.hash = `#/workflow/r/${id}`;
   }) }, '送る');
-  const skipBox = h('div');
   const sync = () => {
     const c = choreOf();
     info.textContent = c ? `${memberNick(c.paid_by)}が承認したら1回分として数えます（1回 ${yen(choreValue(c))}・${memberNick(c.paid_by)}が${memberNick(c.assignee_id)}に払う）。` : '';
     applied = c && /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? choreApplied(c, day.value) : null;
-    status.replaceChildren(...(applied ? ['この日はもう申請しています（', h('a', { href: wfUrl(applied) }, `${wfNo(applied)} ${WF_STATUS[applied.status]}`), '）。'] : []));
+    const skipped = !applied && c && /^\d{4}-\d{2}-\d{2}$/.test(day.value) ? choreSkipped(c, day.value) : null;
+    status.replaceChildren(...(applied ? ['この日はもう申請しています（', h('a', { href: wfUrl(applied) }, `${wfNo(applied)} ${wfStateText(applied)}`), '）。']
+      : skipped ? ['この日は「やらない」と答えています。やった場合は、このまま送ってください。'] : []));
     send.disabled = Boolean(applied);
-    // from the daily question: 「いいえ」 for today, while today is not answered yet
-    skipBox.replaceChildren(...(ask && c && c.assignee_id === me().id && day.value === today && !choreAnswer(c, today)
-      ? [h('p', { class: 'muted small' }, '今日はやらないときは押してください（今日はもう聞きません）。'), choreSkipButton(c, '#/', 'いいえ（今日はやらない）')] : []));
   };
   chore.addEventListener('change', sync);
   day.addEventListener('change', sync);
@@ -1395,8 +1465,7 @@ function renderChoreDoneForm(choreId, date, ask) {
       h('div', { class: 'field' }, h('label', { for: 'chore-done-date' }, 'やった日（やる日）'), day),
       info, status,
       attach.el,
-      error,
-      skipBox),
+      error),
     h('div', { class: 'actions sticky-actions' }, send));
 }
 
@@ -1641,7 +1710,8 @@ function renderLogin() {
         await db.signIn(email.value.trim(), password.value);
         password.value = '';
         resetState();
-        location.hash = '#/';
+        // the page that was opened (e.g. from a notification) stays; only the password page goes home
+        if (!/^#\//.test(location.hash) || route().page === 'password') location.hash = '#/';
         await render();
       } catch (e) {
         console.error(e.detail || e);
@@ -5359,7 +5429,7 @@ async function fullBackup(status) {
 
 // アプリの更新: the version this device runs (APP_VERSION, the same as the service worker's cache name) and a button that drops
 // the saved files and loads the newest version. Sign-in and notifications stay as they are.
-const APP_VERSION = 'v78'; // = CACHE in sw.js (checked by tests/unit/version.test.mjs)
+const APP_VERSION = 'v79'; // = CACHE in sw.js (checked by tests/unit/version.test.mjs)
 
 function appUpdateSection() {
   const version = h('span', { class: 'num' }, APP_VERSION);
@@ -5845,7 +5915,7 @@ function choreRewardCard(c) {
     h('h2', { class: 'with-icon' }, icon('yen'), '家事の対価'),
     h('p', {}, `${memberNick(c.assignee_id)}がやり、${memberNick(c.paid_by)}が1回 ${yen(choreValue(c))}を払います。`),
     h('p', { class: 'small' }, `今月 ${times.length}回・${yen(times.reduce((n, r) => n + r.value, 0))}`, ' ', h('a', { href: '#/chores/pay' }, '家事の対価へ')),
-    answer ? h('p', { class: 'muted small' }, `今日：${answer.status === 'withdrawn' ? 'やらない' : `やる（${WF_STATUS[answer.status]}）`}`)
+    answer ? h('p', { class: 'muted small' }, `今日：${answer.payload.skip && answer.status === 'withdrawn' ? 'やらない' : `やる（${wfStateText(answer)}）`}`)
       : null,
     mine ? h('div', { class: 'actions' }, h('a', { class: 'button primary', href: choreFormUrl(c) }, '家事の実施を申請')) : null);
 }
@@ -6037,4 +6107,7 @@ window.addEventListener('hashchange', () => handleAuthLink().finally(() => rende
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').catch((e) => console.error(`service worker registration failed: ${e.message}`));
 }
-handleAuthLink().finally(() => render());
+handleAuthLink().finally(() => render().finally(clearDeviceNotifications));
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') clearDeviceNotifications();
+});

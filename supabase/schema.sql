@@ -1335,13 +1335,18 @@ begin
     end if;
     if c.assignee_id <> me and not public.is_admin() then raise exception 'only the assignee asks' using errcode = '42501'; end if;
     if (v_payload ->> 'date') !~ '^\d{4}-\d{2}-\d{2}$' then raise exception 'date required' using errcode = '22023'; end if;
-    -- one 申請書 a day (waiting, sent back or done). A 「いいえ」 only stops the daily question: it blocks another
-    -- 「いいえ」, not a 申請書 for that day (the assignee did it after all, 2026-12-07).
+    -- one answer of a chore and day at a time: two answers sent at once (「いいえ」 and a 申請書 in the same
+    -- millisecond, 2026-12-08) wait for each other, so the second one sees the first (2026-12-16)
+    perform pg_advisory_xact_lock(hashtextextended(format('chore_done:%s:%s', c.id, v_payload ->> 'date'), 0));
+    -- one 申請書 a day (waiting, sent back or done) and one 「いいえ」. After a 「いいえ」 a 申請書 for that day
+    -- is sent only on purpose (after_skip: 「やっぱりやった」), never by an answer that crossed it (2026-12-16).
     if exists (select 1 from public.workflow_requests r where r.type_key = 'chore_done'
                and r.payload ->> 'chore_id' = c.id::text and r.payload ->> 'date' = v_payload ->> 'date'
                and (p_self is null or r.id <> p_self)
                and (r.status in ('open', 'returned', 'done')
-                    or (coalesce((v_payload ->> 'skip')::boolean, false) and r.status = 'withdrawn' and (r.payload ->> 'skip')::boolean is true))) then
+                    or (r.status = 'withdrawn' and (r.payload ->> 'skip')::boolean is true
+                        and (coalesce((v_payload ->> 'skip')::boolean, false)
+                             or (p_self is null and not coalesce((v_payload ->> 'after_skip')::boolean, false)))))) then
       raise exception 'already answered for this day' using errcode = '23505';
     end if;
     o_payload := jsonb_build_object('chore_id', c.id, 'date', v_payload ->> 'date', 'skip', coalesce((v_payload ->> 'skip')::boolean, false),
@@ -1454,8 +1459,9 @@ begin
   if (t.reply = 'ack' and p_reply <> 'acked') or (t.reply = 'approve' and p_reply not in ('approved', 'rejected', 'returned')) then
     raise exception 'reply % not for this type', p_reply using errcode = '22023';
   end if;
+  -- 差し戻し and 却下 tell why (2026-12-16: a 却下 without a reason left the applicant guessing)
+  if p_reply in ('returned', 'rejected') and btrim(coalesce(p_comment, '')) = '' then raise exception 'comment required' using errcode = '22023'; end if;
   if p_reply = 'returned' then
-    if btrim(coalesce(p_comment, '')) = '' then raise exception 'comment required' using errcode = '22023'; end if;
     update public.workflow_requests set status = 'returned', updated_at = now(), result_pushed_at = null where id = r.id;
     perform public.wf_log(r.id, 'returned', left(p_comment, 1000));
     return 'returned';
@@ -1556,35 +1562,63 @@ create policy member_insert on public.workflow_attachments for insert to authent
 create policy member_delete on public.workflow_attachments for delete to authenticated
   using (public.is_admin() or (public.is_member() and public.owns_open_request(request_id)));
 
--- 変更の回覧: the changes made directly (by people, an import or SQL) become a request of type 'change' for
--- everyone (replaces the お知らせ of kind 'change' of 2026-11-03). p_ref (2026-12-02): the record changed,
+-- 変更の回覧: the changes made directly (by people, an import or SQL) become a request of type 'change'
+-- (replaces the お知らせ of kind 'change' of 2026-11-03). p_ref (2026-12-02): the record changed,
 -- {table, id}, kept in payload.refs so that the 申請書 opens it (up to 50 per request).
+-- Who confirms it (2026-12-16): the others, people only. Not who made the change (they know it), and not the
+-- administrator's account (public.change_checkers): those waited forever for an account nobody opens.
+create or replace function public.change_checkers(p_actor uuid)
+returns uuid[] language sql stable security definer set search_path = public as $$
+  select coalesce(array_agg(m.id order by m.created_at), '{}') from public.members m
+    where m.active and m.email is not null and m.id is distinct from p_actor
+      and (m.role <> 'admin' or not exists (select 1 from public.members x where x.active and x.email is not null and x.role <> 'admin' and x.id is distinct from p_actor));
+$$;
+revoke all on function public.change_checkers(uuid) from public, anon, authenticated;
+
 create or replace function public.record_change(p_group text, p_year integer, p_title text, p_url text, p_line text, p_ref jsonb default null)
 returns void language plpgsql security definer set search_path = public as $$
 declare
   actor uuid := public.current_member_id();
   k text := format('change:%s:%s:%s:%s', p_group, coalesce(p_year::text, '-'), coalesce(actor::text, 'app'), floor(extract(epoch from now()) / 600)::bigint);
-  everyone uuid[];
+  everyone uuid[] := public.change_checkers(actor);
   rid uuid;
   fresh boolean;
 begin
   if p_line is null or p_line = '' then return; end if;
-  select coalesce(array_agg(id), '{}') into everyone from public.members where active and email is not null;
-  insert into public.workflow_requests (type_key, key, applicant, title, body, payload, approvers, url)
+  insert into public.workflow_requests (type_key, key, applicant, title, body, payload, approvers, url, status, decided_at)
   values ('change', k, actor, left(p_title, 100), left(p_line, 2000),
-          jsonb_build_object('refs', case when p_ref is null then '[]'::jsonb else jsonb_build_array(p_ref) end), everyone, p_url)
+          jsonb_build_object('refs', case when p_ref is null then '[]'::jsonb else jsonb_build_array(p_ref) end), everyone, p_url,
+          case when cardinality(everyone) = 0 then 'done' else 'open' end, case when cardinality(everyone) = 0 then now() end)
   on conflict (key) do update
     set body = left(public.workflow_requests.body || E'\n' || excluded.body, 2000), approvers = excluded.approvers,
         payload = case when jsonb_array_length(coalesce(public.workflow_requests.payload -> 'refs', '[]'::jsonb)) >= 50 then public.workflow_requests.payload
                        else jsonb_set(public.workflow_requests.payload, '{refs}',
                                       coalesce(public.workflow_requests.payload -> 'refs', '[]'::jsonb) || (excluded.payload -> 'refs')) end,
-        status = 'open', decided_at = null, pushed_at = null, updated_at = now()
+        status = excluded.status, decided_at = excluded.decided_at, pushed_at = null, updated_at = now()
   returning id, (xmax = 0) into rid, fresh;
   delete from public.workflow_replies where request_id = rid; -- asked again
   perform public.wf_log(rid, case when fresh then 'submitted' else 'changed' end, case when fresh then null else p_line end);
 end;
 $$;
 revoke all on function public.record_change(text, integer, text, text, text, jsonb) from public, anon, authenticated;
+
+-- the 変更の回覧 still waiting (2026-12-16): asked only of public.change_checkers; done when they all confirmed
+do $$
+declare
+  r public.workflow_requests;
+  who uuid[];
+begin
+  for r in select * from public.workflow_requests where type_key = 'change' and status = 'open' loop
+    who := public.change_checkers(r.applicant);
+    if who is distinct from r.approvers then
+      update public.workflow_requests set approvers = who where id = r.id;
+    end if;
+    if (select count(*) from public.workflow_replies x where x.request_id = r.id and x.member_id = any (who) and x.reply = 'acked') >= cardinality(who) then
+      update public.workflow_requests set status = 'done', decided_at = now(), updated_at = now(), result_pushed_at = now() where id = r.id;
+    end if;
+  end loop;
+end;
+$$;
 
 -- the 確認待ち of the お知らせ move to 変更の回覧 (once; the お知らせ of kind 'change' are removed)
 do $$

@@ -203,7 +203,7 @@ export function createMock() {
           if (!c || !c.paid_by || !c.assignee_id) return { error: [400, '22023', 'not a chore done for its price'] };
           if (c.assignee_id !== me.id && me.role !== 'admin') return { error: [403, '42501', 'only the assignee asks'] };
           if (db.workflow_requests.some((r) => r.id !== self && r.type_key === 'chore_done' && r.payload.chore_id === c.id && r.payload.date === payload.date
-            && (['open', 'returned', 'done'].includes(r.status) || (payload.skip && r.status === 'withdrawn' && r.payload.skip)))) return { error: [409, '23505', 'already answered for this day'] };
+            && (['open', 'returned', 'done'].includes(r.status) || (r.status === 'withdrawn' && r.payload.skip && (payload.skip || (!self && !payload.after_skip)))))) return { error: [409, '23505', 'already answered for this day'] };
           const value = Math.round(c.cycle === 'adhoc' ? Number(c.points_override || 0) : (Number(c.minutes || 0) / 60) * 1000 * Number(c.adjust || 1));
           payload = { chore_id: c.id, date: payload.date, skip: Boolean(payload.skip), member_id: c.assignee_id, payer_id: c.paid_by, value };
           approvers = [c.paid_by];
@@ -260,8 +260,8 @@ export function createMock() {
       }
       if (!(r.approvers || []).includes(me.id)) return send(res, 403, { code: '42501', message: 'not asked' });
       if (r.status !== 'open') return send(res, 400, { code: '22023', message: 'already decided' });
+      if (['returned', 'rejected'].includes(args.p_reply) && !(args.p_comment || '').trim()) return send(res, 400, { code: '22023', message: 'comment required' });
       if (args.p_reply === 'returned') {
-        if (!(args.p_comment || '').trim()) return send(res, 400, { code: '22023', message: 'comment required' });
         Object.assign(r, { status: 'returned', updated_at: nowIso, result_pushed_at: null });
         log(r, 'returned', args.p_comment);
         return send(res, 200, JSON.stringify('returned'));
