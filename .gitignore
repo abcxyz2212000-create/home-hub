@@ -3,3 +3,12 @@ node_modules/
 .env
 mockups/
 reference/
+
+# 個人の家計・書類データ（フォルダ直下に置く。リポジトリに入れない）
+/*.pdf
+/*.xlsx
+/*.xls
+/*.csv
+~$*
+__pycache__/
+*.pyc
