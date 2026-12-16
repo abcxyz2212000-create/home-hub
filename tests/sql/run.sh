@@ -17,6 +17,9 @@ run homehub_test -f tests/sql/supabase_stub.sql
 run homehub_test -f supabase/schema.sql
 run homehub_test -f supabase/schema.sql
 run homehub_test -f tests/sql/rls_test.sql
+run homehub_test -f tests/sql/change_end_seed.sql
+run homehub_test -f supabase/schema.sql
+run homehub_test -f tests/sql/change_end_test.sql
 
 psql -q -v ON_ERROR_STOP=1 -c "drop database if exists homehub_upgrade" -c "create database homehub_upgrade" >/dev/null
 run homehub_upgrade -f tests/sql/supabase_stub.sql

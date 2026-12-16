@@ -722,7 +722,7 @@ function renderNotices(sub) {
       : [['消す', async () => { await setNoticeReads([n], { hidden: true }); render(); }]];
   };
   setView('お知らせ', pageHead({ title: 'お知らせ', icon: 'bell', action: h('a', { class: 'button primary', href: '#/notices/new' }, 'メッセージを送る'),
-    help: ['お知らせ', 'アプリから端末に送った通知と、メッセージが並びます。出るのは、自分宛てと全員宛てのもの、自分が送ったメッセージだけです（ほかの人宛てのものは出ません）。', 'メッセージは送ってから10分ほどで、宛先の人の端末に通知が届きます（自動実行の混み具合で遅れることがあります）。予約したものは、その日時のあとに届きます。', '予算・負担率・負担額・入金や立替の記録の変更や入金の報告は、メニューの「申請」で確認します（種類「変更の回覧」）。',
+    help: ['お知らせ', 'アプリから端末に送った通知と、メッセージが並びます。出るのは、自分宛てと全員宛てのもの、自分が送ったメッセージだけです（ほかの人宛てのものは出ません）。', 'メッセージは送ってから10分ほどで、宛先の人の端末に通知が届きます（自動実行の混み具合で遅れることがあります）。予約したものは、その日時のあとに届きます。', '予算・負担率・負担額・入金や立替の記録が手で変えられたときや、入金の報告があったときは、変えた人以外にここでお知らせします（件名の先頭が画面の名前です。確認や承認はいりません）。マネーフォワードの取り込みで自動で記録された入金は知らせません。',
       '「消す」は自分の画面から消すだけで、相手には残ります。1年たったものは全員から消えます。'] }),
     pending.length ? h('section', { class: 'card' }, h('h2', {}, '予約中'), pending.map((n) => noticeItem(n, { pending: true }))) : null,
     h('section', { class: 'card' },
@@ -1270,7 +1270,7 @@ function renderWorkflowCatalog() {
   };
   setView('新しい申請', pageHead({ title: '新しい申請', icon: 'workflow', back: { href: '#/workflow', text: '申請へ' } }),
     WF_CATALOG.map((g) => h('section', { class: 'card' }, h('h2', {}, g.category), g.types.map(item))),
-    h('p', { class: 'muted small' }, '「変更の回覧」は、予算・負担率や入金・立替の記録が変わったときにアプリが作ります（ここからは申請しません）。'));
+    h('p', { class: 'muted small' }, '予算・負担率や入金・立替の記録を変えたときは、変えた人以外にお知らせが届きます（申請や確認はいりません。以前の「変更の回覧」は「すべて」に残っています）。'));
 }
 
 function renderWorkflowForm(typeKey) {

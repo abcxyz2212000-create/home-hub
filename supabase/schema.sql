@@ -379,6 +379,9 @@ alter table public.transactions add column if not exists deposit_ignored boolean
 alter table public.contracts add column if not exists price_history jsonb not null default '[]'::jsonb check (jsonb_typeof(price_history) = 'array');
 -- 立替 by date (2026-11-01): the day it was paid (its month decides the month of the one-off item).
 alter table public.shared_entries add column if not exists paid_on date;
+-- Written by the app, not by a person (2026-12-17): the 入金 / 受け取り recorded from the bank statement when
+-- the MoneyForward statement is imported. They are facts of the bank, so nobody is told about them.
+alter table public.shared_entries add column if not exists auto boolean not null default false;
 -- 調整 (2026-11-03): a correction of what a person pays (settlements, per-category ratios), either sign;
 -- neither 負担額 nor 立替. Only administrators write it (the member policies allow 'charge' only).
 alter table public.shared_entries drop constraint if exists shared_entries_kind_check;
@@ -995,16 +998,20 @@ returns trigger language plpgsql security definer set search_path = public as $$
 declare
   y integer;
   line text;
+  title text;
 begin
   if tg_op = 'INSERT' then
     y := new.year; line := format('費目「%s」の予算 月%s（新規）', new.category, public.yen_text(new.monthly));
+    title := format('%s年 %sの予算を追加 月%s', y, new.category, public.yen_text(new.monthly));
   elsif tg_op = 'DELETE' then
     y := old.year; line := format('費目「%s」の予算 月%s（削除）', old.category, public.yen_text(old.monthly));
+    title := format('%s年 %sの予算を削除', y, old.category);
   else
     if new.monthly is not distinct from old.monthly and new.category = old.category then return null; end if;
     y := new.year; line := format('費目「%s」の予算 月%s → %s', new.category, public.yen_text(old.monthly), public.yen_text(new.monthly));
+    title := format('%s年 %sの予算を変更 月%s → %s', y, new.category, public.yen_text(old.monthly), public.yen_text(new.monthly));
   end if;
-  perform public.record_change('budget', y, format('%s年の予算・負担率が変わりました', y), format('#/flow/budget/%s', y), line);
+  perform public.record_change('budget', y, '予算と負担率：' || title, format('#/flow/budget/%s', y), line);
   return null;
 end;
 $$;
@@ -1016,7 +1023,7 @@ declare
   wage text;
 begin
   if tg_op = 'DELETE' then
-    perform public.record_change('budget', old.year, format('%s年の予算・負担率が変わりました', old.year), format('#/flow/budget/%s', old.year), format('%s年の予算・負担率を削除', old.year));
+    perform public.record_change('budget', old.year, format('予算と負担率：%s年の予算・負担率を削除', old.year), format('#/flow/budget/%s', old.year), format('%s年の予算・負担率を削除', old.year));
     return null;
   end if;
   if tg_op = 'INSERT' or new.income_monthly is distinct from old.income_monthly then
@@ -1034,7 +1041,8 @@ begin
     lines := lines || ('費目ごとの負担率：' || public.category_ratios_text(new.category_ratios));
   end if;
   if array_length(lines, 1) is null then return null; end if;
-  perform public.record_change('budget', new.year, format('%s年の予算・負担率が変わりました', new.year), format('#/flow/budget/%s', new.year), array_to_string(lines, E'\n'));
+  perform public.record_change('budget', new.year, format('予算と負担率：%s年の負担額・負担率を%s', new.year, case when tg_op = 'INSERT' then '設定' else '変更' end),
+    format('#/flow/budget/%s', new.year), array_to_string(lines, E'\n'));
   return null;
 end;
 $$;
@@ -1060,7 +1068,10 @@ begin
     line := format('%sの%s 月%s（%s〜%s） → 月%s（%s）', public.member_label(new.member_id), new.label, public.yen_text(old.amount),
       public.ym_text(old.start_ym), coalesce(public.ym_text(old.end_ym), ''), public.yen_text(new.amount), period);
   end if;
-  perform public.record_change('budget', y, format('%s年の予算・負担率が変わりました', y), format('#/flow/budget/%s', y), line);
+  perform public.record_change('budget', y, format('予算と負担率：%sの%sを%s', public.member_label(r.member_id), r.label,
+      case tg_op when 'INSERT' then '追加 月' || public.yen_text(new.amount) when 'DELETE' then '削除'
+        else '変更 月' || public.yen_text(old.amount) || ' → ' || public.yen_text(new.amount) end),
+    format('#/flow/budget/%s', y), line);
   return null;
 end;
 $$;
@@ -1075,10 +1086,14 @@ $$;
 create or replace function public.shared_entries_changed()
 returns trigger language plpgsql security definer set search_path = public as $$
 declare
+  e public.shared_entries := coalesce(new, old);
+  what text := case e.kind when 'deposit' then '入金' when 'adjust' then '調整' else case when e.amount < 0 then '立替' else '臨時の費目' end end;
   line text;
   y integer;
   ym text;
 begin
+  -- recorded by the app from the bank statement (shared_entries.auto): nobody needs to be told (2026-12-17)
+  if tg_op = 'INSERT' and new.auto then return null; end if;
   if tg_op = 'INSERT' then
     line := '追加：' || public.shared_entry_text(new); ym := new.ym;
   elsif tg_op = 'DELETE' then
@@ -1089,7 +1104,11 @@ begin
     line := '変更：' || public.shared_entry_text(old) || ' → ' || public.shared_entry_text(new); ym := new.ym;
   end if;
   y := split_part(ym, '-', 1)::integer;
-  perform public.record_change('entries', y, '個人の入金・立替の記録が変わりました', format('#/flow/member/%s', ym), line,
+  perform public.record_change('entries', y,
+    format('個人の入金・立替：%sの%s%sを%s %s %s', public.member_label(e.member_id), what,
+      case when e.label = what then '' else '「' || e.label || '」' end,
+      case tg_op when 'INSERT' then '追加' when 'DELETE' then '削除' else '変更' end, public.ym_text(e.ym), public.yen_text(e.amount)),
+    format('#/flow/member/%s', ym), line,
     jsonb_build_object('table', 'shared_entries', 'id', case when tg_op = 'DELETE' then old.id else new.id end));
   return null;
 end;
@@ -1114,9 +1133,11 @@ begin
     line := format('変更：%s %s %s → %s %s', public.member_label(old.member_id), to_char(old.paid_on, 'FMMM/FMDD'), public.yen_text(old.amount),
       to_char(new.paid_on, 'FMMM/FMDD'), public.yen_text(new.amount));
   end if;
-  -- the 申請書 links to the report itself (payload.refs) and to the month of the transfer
+  -- the お知らせ opens the month of the transfer (p_url); p_ref is the report itself
   perform public.record_change('reports', extract(year from r.paid_on)::integer,
-    format(case when tg_op = 'INSERT' then '%sが入金を報告しました' else '%sの入金の報告が変わりました' end, public.member_label(r.member_id)),
+    format('個人の入金・立替：%s %s %s', case tg_op when 'INSERT' then public.member_label(r.member_id) || 'が入金を報告'
+        when 'DELETE' then public.member_label(r.member_id) || 'の入金の報告を取り消し' else public.member_label(r.member_id) || 'の入金の報告を変更' end,
+      to_char(r.paid_on, 'FMMM/FMDD'), public.yen_text(r.amount)),
     format('#/flow/member/%s', to_char(r.paid_on, 'YYYY-MM')), line, jsonb_build_object('table', 'deposit_reports', 'id', r.id));
   return null;
 end;
@@ -1562,11 +1583,15 @@ create policy member_insert on public.workflow_attachments for insert to authent
 create policy member_delete on public.workflow_attachments for delete to authenticated
   using (public.is_admin() or (public.is_member() and public.owns_open_request(request_id)));
 
--- 変更の回覧: the changes made directly (by people, an import or SQL) become a request of type 'change'
--- (replaces the お知らせ of kind 'change' of 2026-11-03). p_ref (2026-12-02): the record changed,
--- {table, id}, kept in payload.refs so that the 申請書 opens it (up to 50 per request).
--- Who confirms it (2026-12-16): the others, people only. Not who made the change (they know it), and not the
--- administrator's account (public.change_checkers): those waited forever for an account nobody opens.
+-- 変更のお知らせ (2026-12-17): a change made directly (by a person or SQL) becomes an お知らせ of kind 'change' for
+-- the others (public.change_checkers), with nothing to answer: it already took effect, people only need to know.
+-- The title starts with the screen (「予算と負担率：」「個人の入金・立替：」) and says what changed; changes of the same
+-- person and thing within 10 minutes are one お知らせ (「…：3件の変更」, a line each, unread again).
+-- Until then (2026-12-02 .. 12-16) they were a request of type 'change' (変更の回覧) that everyone confirmed;
+-- those requests stay as history. Before that (2026-11-03) an お知らせ that needed a confirmation (needs_ack).
+-- p_ref (2026-12-02): the record changed, {table, id}; the 変更の回覧 kept it to open the record, the お知らせ links
+-- the screen (p_url) instead. Who is told (2026-12-16, public.change_checkers): the others, people only. Not who
+-- made the change (they know it), and not the administrator's account, which nobody opens.
 create or replace function public.change_checkers(p_actor uuid)
 returns uuid[] language sql stable security definer set search_path = public as $$
   select coalesce(array_agg(m.id order by m.created_at), '{}') from public.members m
@@ -1580,24 +1605,19 @@ returns void language plpgsql security definer set search_path = public as $$
 declare
   actor uuid := public.current_member_id();
   k text := format('change:%s:%s:%s:%s', p_group, coalesce(p_year::text, '-'), coalesce(actor::text, 'app'), floor(extract(epoch from now()) / 600)::bigint);
-  everyone uuid[] := public.change_checkers(actor);
-  rid uuid;
-  fresh boolean;
+  others uuid[] := public.change_checkers(actor);
+  nid uuid;
 begin
-  if p_line is null or p_line = '' then return; end if;
-  insert into public.workflow_requests (type_key, key, applicant, title, body, payload, approvers, url, status, decided_at)
-  values ('change', k, actor, left(p_title, 100), left(p_line, 2000),
-          jsonb_build_object('refs', case when p_ref is null then '[]'::jsonb else jsonb_build_array(p_ref) end), everyone, p_url,
-          case when cardinality(everyone) = 0 then 'done' else 'open' end, case when cardinality(everyone) = 0 then now() end)
+  if p_line is null or p_line = '' or cardinality(others) = 0 then return; end if;
+  insert into public.notices (kind, key, from_member, to_members, title, body, url, needs_ack, deliver_at, delivered_at)
+  values ('change', k, actor, others, left(p_title, 100), left(p_line, 1000), p_url, false, now(), now())
   on conflict (key) do update
-    set body = left(public.workflow_requests.body || E'\n' || excluded.body, 2000), approvers = excluded.approvers,
-        payload = case when jsonb_array_length(coalesce(public.workflow_requests.payload -> 'refs', '[]'::jsonb)) >= 50 then public.workflow_requests.payload
-                       else jsonb_set(public.workflow_requests.payload, '{refs}',
-                                      coalesce(public.workflow_requests.payload -> 'refs', '[]'::jsonb) || (excluded.payload -> 'refs')) end,
-        status = excluded.status, decided_at = excluded.decided_at, pushed_at = null, updated_at = now()
-  returning id, (xmax = 0) into rid, fresh;
-  delete from public.workflow_replies where request_id = rid; -- asked again
-  perform public.wf_log(rid, case when fresh then 'submitted' else 'changed' end, case when fresh then null else p_line end);
+    set title = left(split_part(public.notices.title, '：', 1) || '：'
+                     || (cardinality(string_to_array(public.notices.body, E'\n')) + cardinality(string_to_array(excluded.body, E'\n'))) || '件の変更', 100),
+        body = left(public.notices.body || E'\n' || excluded.body, 1000), to_members = excluded.to_members,
+        deliver_at = now(), delivered_at = now()
+  returning id into nid;
+  delete from public.notice_reads where notice_id = nid; -- unread again
 end;
 $$;
 revoke all on function public.record_change(text, integer, text, text, text, jsonb) from public, anon, authenticated;
@@ -1628,7 +1648,7 @@ declare
   everyone uuid[];
 begin
   select coalesce(array_agg(id), '{}') into everyone from public.members where active and email is not null;
-  for n in select * from public.notices where kind = 'change' loop
+  for n in select * from public.notices where kind = 'change' and needs_ack loop
     insert into public.workflow_requests (type_key, key, applicant, title, body, approvers, url, created_at, pushed_at,
       status, decided_at)
     values ('change', n.key, n.from_member, n.title, n.body, everyone, n.url, n.created_at, coalesce(n.delivered_at, now()),
@@ -1642,6 +1662,19 @@ begin
       on conflict do nothing;
     end if;
     delete from public.notices where id = n.id;
+  end loop;
+end;
+$$;
+
+-- 変更の回覧 ends (2026-12-17): the ones still waiting are cancelled, with nothing pushed (result_pushed_at), so
+-- nobody is asked to confirm them any more. They stay as history in 申請 → すべて.
+do $$
+declare
+  r public.workflow_requests;
+begin
+  for r in select * from public.workflow_requests where type_key = 'change' and status = 'open' loop
+    update public.workflow_requests set status = 'cancelled', decided_at = now(), updated_at = now(), result_pushed_at = now() where id = r.id;
+    perform public.wf_log(r.id, 'cancelled', '変更の回覧をやめ、確認のいらないお知らせに変えたため');
   end loop;
 end;
 $$;

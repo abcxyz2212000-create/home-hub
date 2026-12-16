@@ -1112,7 +1112,7 @@ try {
   await page.waitForFunction(() => document.querySelector('#nav a[data-page="workflow"] .nav-count').hidden);
   // 新しい申請: the kinds by category, each with its own form (a 相談・申請 here)
   await page.getByRole('link', { name: '新しい申請' }).click();
-  assert.match(await page.locator('#view').innerText(), /家事[\s\S]*家事の実施[\s\S]*お金[\s\S]*個人間の支払い[\s\S]*一般[\s\S]*回覧[\s\S]*相談・申請[\s\S]*変更の回覧」は/);
+  assert.match(await page.locator('#view').innerText(), /家事[\s\S]*家事の実施[\s\S]*お金[\s\S]*個人間の支払い[\s\S]*一般[\s\S]*回覧[\s\S]*相談・申請[\s\S]*変えた人以外にお知らせが届きます/);
   await page.locator('.wf-kind', { hasText: '相談・申請' }).getByRole('link', { name: '申請する' }).click();
   await page.getByRole('heading', { name: '相談・申請', exact: true }).waitFor();
   await page.getByRole('button', { name: '送る', exact: true }).click();

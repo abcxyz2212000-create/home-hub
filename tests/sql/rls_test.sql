@@ -517,93 +517,89 @@ end $$;
 reset role;
 delete from public.notices;
 
--- 変更の回覧: budget, ratio, base amounts and records become one request per person and thing (10 minutes),
--- with the values before and after, for everyone to confirm; a new change asks everyone again
+-- 変更のお知らせ (2026-12-17): budget, ratio, base amounts and records become one お知らせ of kind 'change' per
+-- person and thing (10 minutes) for the others, with the screen at the head of the title and nothing to confirm;
+-- what the app recorded from the bank statement (shared_entries.auto) is not told; no 変更の回覧 is made
 reset role;
 delete from public.workflow_requests;
+delete from public.notices;
 set role authenticated;
 select pg_temp.login('owner@example.com');
 do $$
 declare
   haru uuid := (select id from public.members where name = '佐藤 春子');
-  n public.workflow_requests;
+  n public.notices;
 begin
   insert into public.budget_years (year, income_monthly, ratio) values (2031, 170210, jsonb_build_object(haru, 299.6));
+  select * into n from public.notices where kind = 'change';
+  if n.title <> '予算と負担率：2031年の負担額・負担率を設定' then raise exception 'first change title: %', n.title; end if;
   insert into public.budgets (year, category, monthly) values (2031, '食費', 30000);
   update public.budgets set monthly = 35000 where year = 2031 and category = '食費';
   update public.budget_years set income_monthly = 180000, category_ratios = jsonb_build_array(jsonb_build_object('category', '水道・光熱費', 'subcategory', '電気代', 'ratio', jsonb_build_object(haru, 30), 'from', '2031-01')) where year = 2031;
   update public.budget_years set updated_at = now() where year = 2031; -- nothing changed: no line
-  select * into n from public.workflow_requests where type_key = 'change';
-  if (select count(*) from public.workflow_requests) <> 1 then raise exception 'one change request per person and year expected'; end if;
-  -- asked of the others, people only: not who made it, not the administrator's account (2026-12-16)
-  if n.title <> '2031年の予算・負担率が変わりました' or n.status <> 'open' or n.applicant is distinct from public.current_member_id()
-     or public.current_member_id() = any (n.approvers)
-     or exists (select 1 from public.members m where m.id = any (n.approvers) and m.role = 'admin')
-     or cardinality(n.approvers) <> (select count(*) from public.members where active and email is not null and role <> 'admin') then raise exception 'change request fields: %', row_to_json(n); end if;
+  if (select count(*) from public.notices where kind = 'change') <> 1 then raise exception 'one change notice per person and year expected'; end if;
+  if exists (select 1 from public.workflow_requests) then raise exception 'a change made a request'; end if;
+  select * into n from public.notices where kind = 'change';
+  -- told to the others, people only: not who made it, not the administrator's account; nothing to confirm
+  if n.title <> '予算と負担率：6件の変更' or n.needs_ack or n.from_member is distinct from public.current_member_id()
+     or n.url <> '#/flow/budget/2031' or n.delivered_at is null
+     or public.current_member_id() = any (n.to_members)
+     or exists (select 1 from public.members m where m.id = any (n.to_members) and m.role = 'admin')
+     or cardinality(n.to_members) <> (select count(*) from public.members where active and email is not null and role <> 'admin') then
+    raise exception 'change notice fields: %', row_to_json(n);
+  end if;
   if n.body not like '%二人の負担額の合計 月170,210円%' or n.body not like '%賃金・千円）：はる 299.6%' or n.body not like '%費目「食費」の予算 月30,000円 → 35,000円%'
      or n.body not like '%二人の負担額の合計 月170,210円 → 180,000円%' or n.body not like '%費目ごとの負担率：電気代 はる 30%（2031年1月から）%' then
-    raise exception 'change request body: %', n.body;
+    raise exception 'change notice body: %', n.body;
   end if;
-  begin perform public.wf_reply(n.id, 'acked', null); raise exception 'who made the change confirmed it';
-  exception when insufficient_privilege then null; end;
   perform pg_catalog.set_config('test.chg', n.id::text, false);
 end $$;
-select pg_temp.login('adv@example.com'); -- a member (はる is an administrator by now)
+select pg_temp.login('adv@example.com'); -- a member: sees it and reads it
 do $$
-declare
-  rid uuid := current_setting('test.chg')::uuid;
 begin
-  begin perform public.wf_reply(rid, 'approved', null); raise exception 'approved a 回覧';
-  exception when invalid_parameter_value then null; end;
-  if public.wf_reply(rid, 'acked', 'みました') <> 'open' then raise exception 'one confirmation is not everyone'; end if;
+  if (select count(*) from public.notices where id = current_setting('test.chg')::uuid) <> 1 then raise exception 'the others do not see the change'; end if;
+  insert into public.notice_reads (notice_id, member_id) values (current_setting('test.chg')::uuid, public.current_member_id());
 end $$;
 select pg_temp.login('owner@example.com');
 do $$
 declare
   haru uuid := (select id from public.members where name = '佐藤 春子');
-  n public.workflow_requests;
 begin
-  select * into n from public.workflow_requests where id = current_setting('test.chg')::uuid;
-  insert into public.shared_entries (member_id, ym, kind, label, amount, memo) values (haru, '2031-01', 'adjust', '精算', -81600, '理由');
-  if (select body from public.workflow_requests where key like 'change:entries:%') <> '追加：はる 2031年1月 調整「精算」 −81,600円（理由）' then
-    raise exception 'entry change: %', (select body from public.workflow_requests where key like 'change:entries:%');
-  end if;
   update public.budgets set monthly = 36000 where year = 2031;
-  if exists (select 1 from public.workflow_replies where request_id = n.id) then raise exception 'a new change must ask everyone again'; end if;
+  if exists (select 1 from public.notice_reads where notice_id = current_setting('test.chg')::uuid) then raise exception 'a new change must be unread again'; end if;
+  if (select title from public.notices where id = current_setting('test.chg')::uuid) <> '予算と負担率：7件の変更' then
+    raise exception 'title after another change: %', (select title from public.notices where id = current_setting('test.chg')::uuid);
+  end if;
+  insert into public.shared_entries (member_id, ym, kind, label, amount, memo) values (haru, '2031-01', 'adjust', '精算', -81600, '理由');
+  if (select row(title, body, url) from public.notices where key like 'change:entries:%')
+     is distinct from row('個人の入金・立替：はるの調整「精算」を追加 2031年1月 −81,600円'::text, '追加：はる 2031年1月 調整「精算」 −81,600円（理由）'::text, '#/flow/member/2031-01'::text) then
+    raise exception 'entry change: %', (select row_to_json(x) from public.notices x where key like 'change:entries:%');
+  end if;
+  -- the 入金 the app recorded from the bank statement: a fact, not told
+  insert into public.shared_entries (member_id, ym, kind, label, amount, memo, auto) values (haru, '2031-01', 'deposit', '入金', 79560, 'マネーフォワードの明細から自動', true);
+  if (select body from public.notices where key like 'change:entries:%') <> '追加：はる 2031年1月 調整「精算」 −81,600円（理由）' then
+    raise exception 'an automatic record was told: %', (select body from public.notices where key like 'change:entries:%');
+  end if;
   insert into public.deposit_reports (member_id, paid_on, amount, memo) values (haru, '2031-01-25', 79560, '1月分');
-  if (select body from public.workflow_requests where key like 'change:reports:%') <> '報告：はる 1/25 79,560円（1月分）' then
-    raise exception 'deposit report: %', (select body from public.workflow_requests where key like 'change:reports:%');
-  end if;
-  -- the 申請書 opens the report itself and the month of the transfer
-  if (select row(title, url, payload -> 'refs') from public.workflow_requests where key like 'change:reports:%')
-     is distinct from row('はるが入金を報告しました'::text, '#/flow/member/2031-01'::text,
-                          jsonb_build_array(jsonb_build_object('table', 'deposit_reports', 'id', (select id from public.deposit_reports where paid_on = '2031-01-25')))) then
-    raise exception 'deposit report request: %', (select row_to_json(x) from public.workflow_requests x where key like 'change:reports:%');
-  end if;
-  if (select payload -> 'refs' -> 0 ->> 'table' from public.workflow_requests where key like 'change:entries:%') <> 'shared_entries' then
-    raise exception 'entry change refs: %', (select payload from public.workflow_requests where key like 'change:entries:%');
+  if (select row(title, body, url) from public.notices where key like 'change:reports:%')
+     is distinct from row('個人の入金・立替：はるが入金を報告 1/25 79,560円'::text, '報告：はる 1/25 79,560円（1月分）'::text, '#/flow/member/2031-01'::text) then
+    raise exception 'deposit report: %', (select row_to_json(x) from public.notices x where key like 'change:reports:%');
   end if;
   delete from public.deposit_reports where paid_on = '2031-01-25';
-  -- the same person's changes within 10 minutes stay one request: the refs and the history grow
-  if (select jsonb_array_length(payload -> 'refs') from public.workflow_requests where key like 'change:reports:%') <> 2 then
-    raise exception 'refs after a second change: %', (select payload from public.workflow_requests where key like 'change:reports:%');
+  if (select title from public.notices where key like 'change:reports:%') <> '個人の入金・立替：2件の変更' then
+    raise exception 'report title after a second change: %', (select title from public.notices where key like 'change:reports:%');
   end if;
-  if (select array_agg(e.action order by e.created_at) from public.workflow_events e join public.workflow_requests r on r.id = e.request_id
-      where r.key like 'change:reports:%') <> array['submitted', 'changed'] then
-    raise exception 'change history: %', (select array_agg(e.action) from public.workflow_events e join public.workflow_requests r on r.id = e.request_id where r.key like 'change:reports:%');
-  end if;
+  if exists (select 1 from public.workflow_requests) then raise exception 'a change made a request'; end if;
   -- people never write requests or replies directly
   begin insert into public.workflow_requests (type_key, title) values ('circular', 'x'); raise exception 'request written directly';
   exception when insufficient_privilege then null; end;
-  begin insert into public.workflow_replies (request_id, member_id, reply) values (n.id, public.current_member_id(), 'acked'); raise exception 'reply written directly';
-  exception when insufficient_privilege then null; end;
 end $$;
 reset role;
+delete from public.notices;
 delete from public.workflow_requests;
 delete from public.shared_entries where ym = '2031-01';
 delete from public.budgets where year = 2031;
 delete from public.budget_years where year = 2031;
-delete from public.workflow_requests;
 
 -- 相談・申請 (generic): everyone else answers; one 却下 ends it, everyone's 承認 decides it
 set role authenticated;

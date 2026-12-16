@@ -132,7 +132,7 @@ test('deposits: recognised by the payer names, from the start month, never twice
   assert.deepEqual(depositCandidates(txs, members).map((c) => [c.tx.id, c.member_id]), [['t1', 'm-a']]);
   assert.deepEqual(depositCandidates(txs, members, '2025-12').map((c) => c.tx.id), ['t1', 't2']);
   const e = depositEntryFor({ tx: txs[0], member_id: 'm-a' });
-  assert.deepEqual([e.member_id, e.ym, e.kind, e.label, e.amount], ['m-a', '2026-02', 'deposit', '入金', 50000]);
+  assert.deepEqual([e.member_id, e.ym, e.kind, e.label, e.amount, e.auto], ['m-a', '2026-02', 'deposit', '入金', 50000, true]);
   assert.match(e.memo, /2026\/02\/10 サトウ ハナコ/);
 });
 
@@ -147,7 +147,7 @@ test('money paid out to a member: recognised by the payee only, recorded as a on
   const txs = [line({ id: 'o1', d: 'サトウ タロウ', a: -20000 }), line({ id: 'o2', d: 'サンプル駐車場(依頼人名:サトウ ハナコ)', a: -9000 }), line({ id: 'i1', d: 'サトウ ハナコ', a: 50000 })];
   assert.deepEqual(depositCandidates(txs, members).map((c) => [c.tx.id, c.member_id]), [['o1', 'm-b'], ['i1', 'm-a']]);
   const e = depositEntryFor({ tx: txs[0], member_id: 'm-b' });
-  assert.deepEqual([e.member_id, e.ym, e.kind, e.label, e.amount], ['m-b', '2026-03', 'charge', '共用口座からの受け取り', 20000]);
+  assert.deepEqual([e.member_id, e.ym, e.kind, e.label, e.amount, e.auto], ['m-b', '2026-03', 'charge', '共用口座からの受け取り', 20000, true]);
   // member flows are not outside income or payments
   const s = summarizeMonth(txs, members);
   assert.deepEqual(s.memberFlows.map((t) => t.id), ['o1', 'i1']);

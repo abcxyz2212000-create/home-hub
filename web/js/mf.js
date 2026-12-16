@@ -245,6 +245,7 @@ export function depositCandidates(txs, members, from = DEPOSIT_AUTO_FROM) {
   return out;
 }
 
+// auto: written by the app from the bank statement, so nobody is told about it (2026-12-17, shared_entries.auto)
 export function depositEntryFor({ tx, member_id }) {
   if (tx.amount < 0) {
     return {
@@ -254,6 +255,7 @@ export function depositEntryFor({ tx, member_id }) {
       label: '共用口座からの受け取り',
       amount: -tx.amount,
       memo: `マネーフォワードの明細から自動（${tx.date.replace(/-/g, '/')} ${payeeText(tx.description).slice(0, 60)}）`,
+      auto: true,
     };
   }
   return {
@@ -263,5 +265,6 @@ export function depositEntryFor({ tx, member_id }) {
     label: '入金',
     amount: tx.amount,
     memo: `マネーフォワードの明細から自動（${tx.date.replace(/-/g, '/')} ${tx.description.slice(0, 60)}）`,
+    auto: true,
   };
 }
